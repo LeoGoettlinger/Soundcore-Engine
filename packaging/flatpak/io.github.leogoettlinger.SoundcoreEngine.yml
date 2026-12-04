@@ -31,6 +31,7 @@ modules:
     buildsystem: cmake-ninja
     config-opts:
       - -DCMAKE_BUILD_TYPE=Release
+      - -DHIDAPI_WITH_HIDRAW=OFF
       - -DHIDAPI_WITH_LIBUSB=ON
     sources:
       - type: archive

@@ -28,7 +28,10 @@ pkg_check_modules(PORTAUDIO REQUIRED IMPORTED_TARGET portaudio-2.0)
 
 # libusb/hidapi - Mixcast HID control
 pkg_check_modules(LIBUSB REQUIRED IMPORTED_TARGET libusb-1.0)
-pkg_check_modules(HIDAPI REQUIRED IMPORTED_TARGET hidapi-hidraw)
+pkg_check_modules(HIDAPI IMPORTED_TARGET hidapi-hidraw)
+if(NOT HIDAPI_FOUND)
+    pkg_check_modules(HIDAPI REQUIRED IMPORTED_TARGET hidapi-libusb)
+endif()
 
 # FFmpeg - audio encoding/decoding
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavformat libavcodec libavutil libswresample)
