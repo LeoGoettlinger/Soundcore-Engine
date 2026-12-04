@@ -15,6 +15,16 @@ finish-args:
   - --talk-name=org.freedesktop.Notifications
 
 modules:
+  - name: libusb
+    buildsystem: autotools
+    config-opts:
+      - --disable-udev
+      - --disable-static
+    sources:
+      - type: archive
+        url: https://github.com/libusb/libusb/archive/refs/tags/v1.0.30.tar.gz
+        sha256: 2ae28adb0bb9558c86135c4e1c11b320b0805461e207a64a6e520a114094bf07
+
   - name: portaudio
     buildsystem: cmake-ninja
     config-opts:
