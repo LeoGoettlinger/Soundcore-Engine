@@ -1,0 +1,88 @@
+# Build directories
+build/
+install/
+*.build/
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+*.cmake
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Qt
+*.qm
+moc_*.cpp
+ui_*.h
+qrc_*.cpp
+
+# Compiled objects
+*.o
+*.obj
+*.so
+*.dylib
+*.dll
+*.lib
+*.a
+*.exp
+
+# Executables
+SoundcoreEngine
+SoundcoreEngine.exe
+*.app/
+
+# Package outputs
+*.AppImage
+*.dmg
+*.msi
+*.exe
+*.deb
+*.rpm
+*.tar.gz
+*.tar.xz
+
+# Logs
+*.log
+*.out
+
+# Test outputs
+Testing/
+test-results/
+
+# Submodule build artifacts (if built in-place)
+third_party/mixxx/build/
+third_party/audacity/build/
+third_party/rodey/build/
+
+# Local config
+*.ini.local
+settings.local.ini
+
+# VCPKG/Conan
+vcpkg/
+conan/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+venv/
+.env
+
+# Temporary files
+*.tmp
+*.temp
+.cache/
+
+# Documentation build
+docs/build/
+docs/_build/

@@ -1,0 +1,15 @@
+<RCC>
+    <qresource prefix="/qml">
+        <file>qml/MainWindow.qml</file>
+        <file>qml/DjMode.qml</file>
+        <file>qml/RecordMode.qml</file>
+        <file>qml/DeckWidget.qml</file>
+        <file>qml/WaveformWidget.qml</file>
+        <file>qml/TrackHeaderWidget.qml</file>
+        <file>qml/EffectsPanel.qml</file>
+        <file>qml/LibraryBrowser.qml</file>
+        <file>qml/StreamingBrowser.qml</file>
+        <file>qml/MixcastPanel.qml</file>
+        <file>qml/SettingsDialog.qml</file>
+    </qresource>
+</RCC>

@@ -1,0 +1,40 @@
+<RCC>
+    <qresource prefix="/icons">
+        <file>icons/app-icon.png</file>
+        <file>icons/app-icon.svg</file>
+        <file>icons/play.svg</file>
+        <file>icons/pause.svg</file>
+        <file>icons/stop.svg</file>
+        <file>icons/record.svg</file>
+        <file>icons/loop.svg</file>
+        <file>icons/cue.svg</file>
+        <file>icons/sync.svg</file>
+        <file>icons/hotcue.svg</file>
+        <file>icons/eq-high.svg</file>
+        <file>icons/eq-mid.svg</file>
+        <file>icons/eq-low.svg</file>
+        <file>icons/filter.svg</file>
+        <file>icons/effects.svg</file>
+        <file>icons/library.svg</file>
+        <file>icons/playlist.svg</file>
+        <file>icons/crate.svg</file>
+        <file>icons/search.svg</file>
+        <file>icons/settings.svg</file>
+        <file>icons/mixcast.svg</file>
+        <file>icons/spotify.svg</file>
+        <file>icons/tidal.svg</file>
+        <file>icons/mute.svg</file>
+        <file>icons/solo.svg</file>
+        <file/arm.svg</file>
+        <file>icons/monitor.svg</file>
+        <file>icons/waveform.svg</file>
+        <file/export.svg</file>
+        <file/import.svg</file>
+        <file/undo.svg</file>
+        <file/redo.svg</file>
+        <file/cut.svg</file>
+        <file/copy.svg</file>
+        <file/paste.svg</file>
+        <file/delete.svg</file>
+    </qresource>
+</RCC>

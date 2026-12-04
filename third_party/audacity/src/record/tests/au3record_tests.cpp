@@ -1,0 +1,865 @@
+/*
+ * Audacity: A Digital Audio Editor
+ */
+#include <algorithm>
+#include <cfloat>
+
+#include <gtest/gtest.h>
+#include <gmock/gmock.h>
+
+#include "../internal/au3/au3record.h"
+
+#include "rcommand/tests/mocks/commanddispatchermock.h"
+#include "context/tests/mocks/globalcontextmock.h"
+#include "context/tests/mocks/playbackstatemock.h"
+#include "project/tests/mocks/audacityprojectmock.h"
+#include "project/tests/testtools.h"
+#include "trackedit/tests/mocks/selectioncontrollermock.h"
+#include "trackedit/tests/mocks/trackeditprojectmock.h"
+#include "trackedit/tests/mocks/tracknavigationcontrollermock.h"
+
+#include "au3audio/tests/mocks/audioenginemock.h"
+#include "playback/tests/mocks/playbackconfigurationmock.h"
+#include "audio/tests/mocks/audiodrivercontrollermock.h"
+#include "mocks/recordconfigurationmock.h"
+
+#include "au3wrap/internal/au3project.h"
+#include "au3wrap/internal/domaccessor.h"
+#include "au3wrap/au3types.h"
+
+#include "playback/playbackcommands.h"
+
+#include "au3-mixer/AudioIOSequences.h"
+#include "au3-track/PendingTracks.h"
+#include "au3-wave-track/WaveTrack.h"
+#include "au3-wave-track/WaveClip.h"
+#include "au3-clip-processing/ClipFades.h"
+
+using ::testing::_;
+using ::testing::DoAll;
+using ::testing::InSequence;
+using ::testing::Invoke;
+using ::testing::NiceMock;
+using ::testing::Return;
+using ::testing::SaveArg;
+using ::testing::Truly;
+
+using namespace au::au3;
+
+namespace au::record {
+constexpr static double TEST_SAMPLE_RATE = 44100.0;
+
+class Au3RecordTests : public ::testing::Test
+{
+public:
+    void SetUp() override
+    {
+        m_record = std::make_shared<Au3Record>(muse::modularity::globalCtx());
+
+        m_globalContext = std::make_shared<NiceMock<context::GlobalContextMock> >();
+        m_commandDispatcher = std::make_shared<NiceMock<muse::rcommand::CommandDispatcherMock> >();
+        ON_CALL(*m_commandDispatcher, dispatch(_, _))
+        .WillByDefault([](const muse::rcommand::Request& request, bool) {
+            return muse::async::make_promise<muse::rcommand::Response>([request](auto resolve) {
+                return resolve(muse::rcommand::make_response(request, muse::make_ok()));
+            });
+        });
+        m_selectionController = std::make_shared<NiceMock<trackedit::SelectionControllerMock> >();
+        m_trackNavigationController = std::make_shared<NiceMock<trackedit::TrackNavigationControllerMock> >();
+        ON_CALL(*m_trackNavigationController, focusedTrack())
+        .WillByDefault(Return(trackedit::INVALID_TRACK));
+        m_playbackState = std::make_shared<NiceMock<context::PlaybackStateMock> >();
+        m_audioEngine = std::make_shared<NiceMock<audio::AudioEngineMock> >();
+        m_recordConfiguration = std::make_shared<NiceMock<RecordConfigurationMock> >();
+        m_audioDriverController = std::make_shared<NiceMock<audio::AudioDriverControllerMock> >();
+        m_playbackConfiguration = std::make_shared<NiceMock<playback::PlaybackConfigurationMock> >();
+        m_trackeditProject = std::make_shared<NiceMock<trackedit::TrackeditProjectMock> >();
+        m_currentProject = std::make_shared<NiceMock<project::AudacityProjectMock> >();
+
+        m_record->globalContext.set(m_globalContext);
+        m_record->commandDispatcher.set(m_commandDispatcher);
+        m_record->selectionController.set(m_selectionController);
+        m_record->trackNavigationController.set(m_trackNavigationController);
+        m_record->audioEngine.set(m_audioEngine);
+        m_record->recordConfiguration.set(m_recordConfiguration);
+        m_record->audioDriverController.set(m_audioDriverController);
+        m_record->playbackConfiguration.set(m_playbackConfiguration);
+
+        ON_CALL(*m_globalContext, currentProject())
+        .WillByDefault(Return(m_currentProject));
+        ON_CALL(*m_globalContext, playbackState())
+        .WillByDefault(Return(m_playbackState));
+        ON_CALL(*m_globalContext, currentTrackeditProject())
+        .WillByDefault(Return(m_trackeditProject));
+
+        ON_CALL(*m_audioEngine, isBusy())
+        .WillByDefault(Invoke([this]() { return m_engineBusy; }));
+        ON_CALL(*m_audioEngine, isCapturing())
+        .WillByDefault(Return(false));
+        ON_CALL(*m_audioEngine, stopTransport())
+        .WillByDefault(Invoke([this]() { m_engineBusy = false; }));
+        ON_CALL(*m_audioEngine, recordingClipChanged())
+        .WillByDefault(Return(m_recordingClipChanged));
+        ON_CALL(*m_audioEngine, startTransport(_, _, _, _, _, _))
+        .WillByDefault(Return(1));
+
+        ON_CALL(*m_audioDriverController, inputDevices())
+        .WillByDefault(Return(std::vector<std::string> { "Test Input Device" }));
+        ON_CALL(*m_audioDriverController, inputChannelsAvailable())
+        .WillByDefault(Return(2));
+
+        audio::AudioConfiguration audioConfiguration;
+        audioConfiguration.inputChannels = 2;
+        ON_CALL(*m_audioDriverController, configuration())
+        .WillByDefault(Return(audioConfiguration));
+
+        ON_CALL(*m_recordConfiguration, leadInTimeDuration())
+        .WillByDefault(Return(2.0));
+        ON_CALL(*m_recordConfiguration, crossfadeDuration())
+        .WillByDefault(Return(0.0));
+        ON_CALL(*m_recordConfiguration, isOverdubOn())
+        .WillByDefault(Return(true));
+
+        ON_CALL(*m_playbackConfiguration, playbackMeterType())
+        .WillByDefault(Return(playback::PlaybackMeterType::MeterType::DbLog));
+        ON_CALL(*m_playbackConfiguration, playbackMeterDbRange())
+        .WillByDefault(Return(playback::PlaybackMeterDbRange::DbRange::Range60));
+
+        initTestProject();
+    }
+
+    void TearDown() override
+    {
+        // Guard against a fatal failure during setup leaving the project
+        // uninitialized; projectRef() would otherwise dereference a null pointer
+        if (m_au3ProjectAccessor && m_au3ProjectAccessor->au3ProjectPtr()) {
+            PendingTracks::Get(projectRef()).ClearPendingTracks();
+            Au3TrackList::Get(projectRef()).Clear();
+
+            m_au3ProjectAccessor->clearSavedState();
+            m_au3ProjectAccessor->close();
+        }
+
+        testtools::removeProjectIfExists(m_workingProjectPath);
+    }
+
+    void initTestProject()
+    {
+        m_au3ProjectAccessor = std::make_shared<Au3ProjectAccessor>(muse::modularity::globalCtx());
+
+        // Load a working copy of the empty-project fixture shared with the trackedit tests
+        const std::string source = std::string(record_tests_DATA_ROOT) + "/../../trackedit/tests/data/empty.aup4";
+        m_workingProjectPath = std::string(record_tests_DATA_ROOT) + "/empty_working.aup4";
+        testtools::removeProjectIfExists(m_workingProjectPath);
+        ASSERT_TRUE(testtools::copyFile(source, m_workingProjectPath));
+
+        constexpr auto discardAutosave = false;
+        muse::Ret ret = m_au3ProjectAccessor->load(muse::io::path_t(m_workingProjectPath), discardAutosave);
+        ASSERT_TRUE(ret);
+
+        ON_CALL(*m_currentProject, au3ProjectPtr())
+        .WillByDefault(Return(m_au3ProjectAccessor->au3ProjectPtr()));
+    }
+
+    Au3Project& projectRef() const
+    {
+        return *reinterpret_cast<Au3Project*>(m_au3ProjectAccessor->au3ProjectPtr());
+    }
+
+    Au3WaveTrack* addMonoTrack(bool selected)
+    {
+        return addTrack(1, selected);
+    }
+
+    Au3WaveTrack* addTrack(size_t channels, bool selected)
+    {
+        auto& trackFactory = Au3WaveTrackFactory::Get(projectRef());
+        auto track = trackFactory.Create(channels, sampleFormat::floatSample, TEST_SAMPLE_RATE);
+        Au3TrackList::Get(projectRef()).Add(track, ::TrackList::DoAssignId::Yes,
+                                            ::TrackList::EventPublicationSynchrony::Synchronous);
+        track->SetSelected(selected);
+        return track.get();
+    }
+
+    Au3WaveTrack* addSelectedMonoTrack()
+    {
+        return addMonoTrack(true);
+    }
+
+    static bool plays(const TransportSequences& sequences, const Au3WaveTrack* track)
+    {
+        return std::any_of(sequences.playbackSequences.begin(), sequences.playbackSequences.end(), [track](const auto& sequence) {
+            return sequence->FindChannelGroup() == track;
+        });
+    }
+
+    void focusTrack(const Au3WaveTrack* track)
+    {
+        ON_CALL(*m_trackNavigationController, focusedTrack())
+        .WillByDefault(Return(trackedit::TrackId(track->GetId())));
+    }
+
+    void setInputChannels(int channels)
+    {
+        audio::AudioConfiguration audioConfiguration;
+        audioConfiguration.inputChannels = channels;
+        ON_CALL(*m_audioDriverController, configuration())
+        .WillByDefault(Return(audioConfiguration));
+        ON_CALL(*m_audioDriverController, inputChannelsAvailable())
+        .WillByDefault(Return(channels));
+    }
+
+    std::vector<trackedit::TrackId> recordedTrackIds() const
+    {
+        std::vector<trackedit::TrackId> ids;
+        for (const auto& key : m_record->recordingClipKeys()) {
+            ids.push_back(key.trackId);
+        }
+        return ids;
+    }
+
+    std::vector<size_t> recordedTrackChannels() const
+    {
+        std::vector<size_t> channels;
+        for (const auto& id : recordedTrackIds()) {
+            const Au3WaveTrack* track = DomAccessor::findWaveTrack(projectRef(), Au3TrackId(id));
+            channels.push_back(track ? track->NChannels() : 0);
+        }
+        return channels;
+    }
+
+    static trackedit::TrackId idOf(const Au3WaveTrack* track)
+    {
+        return trackedit::TrackId(track->GetId());
+    }
+
+    std::shared_ptr<Au3Record> m_record;
+
+    std::shared_ptr<context::GlobalContextMock> m_globalContext;
+    std::shared_ptr<muse::rcommand::CommandDispatcherMock> m_commandDispatcher;
+    std::shared_ptr<trackedit::SelectionControllerMock> m_selectionController;
+    std::shared_ptr<trackedit::TrackNavigationControllerMock> m_trackNavigationController;
+    std::shared_ptr<context::PlaybackStateMock> m_playbackState;
+    std::shared_ptr<audio::AudioEngineMock> m_audioEngine;
+    std::shared_ptr<RecordConfigurationMock> m_recordConfiguration;
+    std::shared_ptr<audio::AudioDriverControllerMock> m_audioDriverController;
+    std::shared_ptr<playback::PlaybackConfigurationMock> m_playbackConfiguration;
+    std::shared_ptr<trackedit::TrackeditProjectMock> m_trackeditProject;
+    std::shared_ptr<project::AudacityProjectMock> m_currentProject;
+
+    std::shared_ptr<Au3ProjectAccessor> m_au3ProjectAccessor;
+    std::string m_workingProjectPath;
+
+    muse::async::Channel<Au3TrackId, Au3ClipId> m_recordingClipChanged;
+    bool m_engineBusy = false;
+};
+
+TEST_F(Au3RecordTests, LeadInRecordingStartsAtPlayheadPosition)
+{
+    //! [GIVEN] A selected track, the playhead at 8s and a stale selection start at 5s
+    //! (e.g. left behind by a previous recording)
+    addSelectedMonoTrack();
+    ON_CALL(*m_playbackState, playbackPosition())
+    .WillByDefault(Return(muse::secs_t(8.0)));
+    ON_CALL(*m_selectionController, selectionStartTime())
+    .WillByDefault(Return(trackedit::secs_t(5.0)));
+
+    double startedAt = -1.0;
+    audio::IAudioEngine::StartTransportOptions transportOptions;
+    EXPECT_CALL(*m_audioEngine, startTransport(_, _, _, _, _, _))
+    .WillOnce(DoAll(SaveArg<1>(&startedAt), SaveArg<5>(&transportOptions), Return(1)));
+
+    //! [THEN] The playhead is repositioned to the start of the lead-in (8s - 2s pre-roll)
+    EXPECT_CALL(*m_commandDispatcher,
+                dispatch(Truly([](const muse::rcommand::Request& request) {
+        return request.command == playback::PLAYBACK_SEEK_COMMAND
+               && request.params.at(playback::PLAYBACK_SEEK_TIME_PARAM).toDouble() == 6.0;
+    }), _));
+
+    //! [WHEN] Lead-in recording is initiated
+    muse::Ret ret = m_record->leadInRecording();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] The stream starts recording at the playhead position, not at the
+    //! stale selection start
+    EXPECT_DOUBLE_EQ(startedAt, 8.0);
+    EXPECT_DOUBLE_EQ(transportOptions.leadInTime, 2.0);
+}
+
+TEST_F(Au3RecordTests, LeadInRecordingAtZeroPlayheadFails)
+{
+    //! [GIVEN] A selected track and the playhead at 0s — there is nothing to pre-roll
+    addSelectedMonoTrack();
+    ON_CALL(*m_playbackState, playbackPosition())
+    .WillByDefault(Return(muse::secs_t(0.0)));
+
+    EXPECT_CALL(*m_audioEngine, startTransport(_, _, _, _, _, _))
+    .Times(0);
+
+    //! [WHEN] Lead-in recording is initiated
+    muse::Ret ret = m_record->leadInRecording();
+
+    //! [THEN] It fails and no stream is started
+    EXPECT_FALSE(ret);
+}
+
+TEST_F(Au3RecordTests, RecordingToNewTrackUsesConfiguredTrackName)
+{
+    //! [GIVEN] No recordable track exists and a custom recording track name
+    //! with the track number suffix is configured
+    RecordingTrackNameOptions nameOptions;
+    nameOptions.useCustomName = true;
+    nameOptions.customName = "MyTake";
+    nameOptions.addTrackNumber = true;
+    ON_CALL(*m_recordConfiguration, recordingTrackNameOptions())
+    .WillByDefault(Return(nameOptions));
+
+    EXPECT_CALL(*m_audioEngine, startTransport(_, _, _, _, _, _))
+    .WillOnce(Return(1));
+
+    //! [WHEN] Recording is initiated
+    muse::Ret ret = m_record->start();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] Recording goes to a new track named after the configured scheme
+    const auto tracks = Au3TrackList::Get(projectRef()).Any<Au3WaveTrack>();
+    ASSERT_EQ(tracks.size(), 1u);
+    EXPECT_EQ((*tracks.begin())->NChannels(), 2u);
+    EXPECT_EQ((*tracks.begin())->GetName(), wxString("MyTake_1"));
+}
+
+TEST_F(Au3RecordTests, RecordingWithBusyEngineStartsUnpausedAtPlayhead)
+{
+    //! [GIVEN] A selected track, the playhead at 8s and the engine still holding
+    //! a (possibly paused) playback stream
+    addSelectedMonoTrack();
+    m_engineBusy = true;
+    ON_CALL(*m_playbackState, playbackPosition())
+    .WillByDefault(Return(muse::secs_t(8.0)));
+
+    double startedAt = -1.0;
+
+    //! [THEN] The old stream is stopped, the engine pause flag (which survives
+    //! stream restarts) is cleared, and only then recording starts
+    InSequence seq;
+    EXPECT_CALL(*m_audioEngine, stopTransport());
+    EXPECT_CALL(*m_audioEngine, pauseTransport(false));
+    EXPECT_CALL(*m_audioEngine, startTransport(_, _, _, _, _, _))
+    .WillOnce(DoAll(SaveArg<1>(&startedAt), Return(1)));
+
+    //! [WHEN] Recording is initiated
+    muse::Ret ret = m_record->start();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] Recording starts at the playhead position
+    EXPECT_DOUBLE_EQ(startedAt, 8.0);
+}
+
+TEST_F(Au3RecordTests, SoundActivationLevelIsClampedToTheMeterRange)
+{
+    //! [GIVEN] Sound activated recording at the default level and a meter showing only down to -36 dB
+    addSelectedMonoTrack();
+    ON_CALL(*m_recordConfiguration, isSoundActivatedRecordingOn())
+    .WillByDefault(Return(true));
+    ON_CALL(*m_recordConfiguration, soundActivationLevel())
+    .WillByDefault(Return(audio::DEFAULT_SOUND_ACTIVATION_LEVEL_DB));
+    ON_CALL(*m_playbackConfiguration, playbackMeterDbRange())
+    .WillByDefault(Return(playback::PlaybackMeterDbRange::DbRange::Range36));
+
+    audio::IAudioEngine::StartTransportOptions transportOptions;
+    EXPECT_CALL(*m_audioEngine, startTransport(_, _, _, _, _, _))
+    .WillOnce(DoAll(SaveArg<5>(&transportOptions), Return(1)));
+
+    //! [WHEN] Recording is initiated
+    muse::Ret ret = m_record->start();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] The engine gets the level the meter can show
+    EXPECT_TRUE(transportOptions.soundActivatedRecording);
+    EXPECT_DOUBLE_EQ(transportOptions.soundActivationLevelDb, -36.0);
+}
+
+TEST_F(Au3RecordTests, SoundActivationLevelWithinTheMeterRangeIsKept)
+{
+    //! [GIVEN] Sound activated recording at the default level and a meter showing down to -60 dB
+    addSelectedMonoTrack();
+    ON_CALL(*m_recordConfiguration, isSoundActivatedRecordingOn())
+    .WillByDefault(Return(true));
+    ON_CALL(*m_recordConfiguration, soundActivationLevel())
+    .WillByDefault(Return(audio::DEFAULT_SOUND_ACTIVATION_LEVEL_DB));
+
+    audio::IAudioEngine::StartTransportOptions transportOptions;
+    EXPECT_CALL(*m_audioEngine, startTransport(_, _, _, _, _, _))
+    .WillOnce(DoAll(SaveArg<5>(&transportOptions), Return(1)));
+
+    //! [WHEN] Recording is initiated
+    muse::Ret ret = m_record->start();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] The engine gets the configured level
+    EXPECT_DOUBLE_EQ(transportOptions.soundActivationLevelDb, audio::DEFAULT_SOUND_ACTIVATION_LEVEL_DB);
+}
+
+TEST_F(Au3RecordTests, FailingToStartRecordingWithinAClipLeavesTheClipAsItWas)
+{
+    //! [GIVEN] A selected track with a clip that has fades, and the playhead within the clip
+    constexpr double clipDuration = 2.0;
+    constexpr double fadeIn = 1.0;
+    constexpr double fadeOut = 0.5;
+    constexpr double recordingStart = fadeIn / 2;
+    Au3WaveTrack* track = addSelectedMonoTrack();
+    const auto clip = track->CreateClip(0.0, "clip");
+    const std::vector<float> samples(static_cast<size_t>(clipDuration * TEST_SAMPLE_RATE), 0.0f);
+    constSamplePtr buffer = reinterpret_cast<constSamplePtr>(samples.data());
+    clip->Append(&buffer, sampleFormat::floatSample, samples.size(), 1, sampleFormat::floatSample);
+    clip->Flush();
+    track->InsertInterval(clip, true);
+    ClipFades::Get(*clip).setFadeIn(fadeIn);
+    ClipFades::Get(*clip).setFadeOut(fadeOut);
+    ON_CALL(*m_playbackState, playbackPosition()).WillByDefault(Return(muse::secs_t(recordingStart)));
+
+    //! [WHEN] Recording fails to start
+    EXPECT_CALL(*m_audioEngine, startTransport(_, _, _, _, _, _)).WillOnce(Return(0 /* failure */));
+    const muse::Ret ret = m_record->start();
+    EXPECT_FALSE(ret);
+
+    //! [THEN] The clip is neither split nor stripped of its fades
+    EXPECT_DOUBLE_EQ(clip->GetPlayEndTime(), clipDuration);
+    EXPECT_DOUBLE_EQ(ClipFades::Get(*clip).fadeIn(), fadeIn);
+    EXPECT_DOUBLE_EQ(ClipFades::Get(*clip).fadeOut(), fadeOut);
+}
+
+TEST_F(Au3RecordTests, RecordingWithOverdubPlaysOnlyTheTracksNotRecordedInto)
+{
+    //! [GIVEN] Overdub is on, a selected track to record into and another track
+    Au3WaveTrack* armedTrack = addSelectedMonoTrack();
+    Au3WaveTrack* otherTrack = addMonoTrack(false);
+
+    TransportSequences sequences;
+    EXPECT_CALL(*m_audioEngine, startTransport(_, _, _, _, _, _))
+    .WillOnce(DoAll(SaveArg<0>(&sequences), Return(1)));
+
+    //! [WHEN] Recording is initiated
+    muse::Ret ret = m_record->start();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] The other track plays, the one recorded into does not
+    EXPECT_TRUE(plays(sequences, otherTrack));
+    EXPECT_FALSE(plays(sequences, armedTrack));
+}
+
+TEST_F(Au3RecordTests, RecordingWithoutOverdubPlaysNothing)
+{
+    //! [GIVEN] Overdub is off, a selected track to record into and another track
+    ON_CALL(*m_recordConfiguration, isOverdubOn())
+    .WillByDefault(Return(false));
+    addSelectedMonoTrack();
+    addMonoTrack(false);
+
+    TransportSequences sequences;
+    EXPECT_CALL(*m_audioEngine, startTransport(_, _, _, _, _, _))
+    .WillOnce(DoAll(SaveArg<0>(&sequences), Return(1)));
+
+    //! [WHEN] Recording is initiated
+    muse::Ret ret = m_record->start();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] Nothing plays while recording
+    EXPECT_TRUE(sequences.playbackSequences.empty());
+}
+
+TEST_F(Au3RecordTests, LeadInRecordingWithOverdubPlaysAllTracksAndTheTrackRecordedIntoUntilRecordingStarts)
+{
+    //! [GIVEN] Overdub is on, a selected track to record into, another track
+    //! and the playhead at 8s
+    Au3WaveTrack* armedTrack = addSelectedMonoTrack();
+    Au3WaveTrack* otherTrack = addMonoTrack(false);
+    ON_CALL(*m_playbackState, playbackPosition())
+    .WillByDefault(Return(muse::secs_t(8.0)));
+
+    TransportSequences sequences;
+    EXPECT_CALL(*m_audioEngine, startTransport(_, _, _, _, _, _))
+    .WillOnce(DoAll(SaveArg<0>(&sequences), Return(1)));
+
+    //! [WHEN] Lead-in recording is initiated
+    muse::Ret ret = m_record->leadInRecording();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] Both tracks play, the one recorded into only during the lead-in time
+    EXPECT_TRUE(plays(sequences, otherTrack));
+    EXPECT_TRUE(plays(sequences, armedTrack));
+    ASSERT_EQ(sequences.leadInTimeSequences.size(), 1u);
+    EXPECT_EQ(sequences.leadInTimeSequences.front()->FindChannelGroup(), armedTrack);
+}
+
+TEST_F(Au3RecordTests, LeadInRecordingWithoutOverdubPlaysTheTrackRecordedIntoUntilRecordingStarts)
+{
+    //! [GIVEN] Overdub is off, a selected track to record into, another track
+    //! and the playhead at 8s
+    ON_CALL(*m_recordConfiguration, isOverdubOn())
+    .WillByDefault(Return(false));
+    Au3WaveTrack* armedTrack = addSelectedMonoTrack();
+    Au3WaveTrack* otherTrack = addMonoTrack(false);
+    ON_CALL(*m_playbackState, playbackPosition())
+    .WillByDefault(Return(muse::secs_t(8.0)));
+
+    TransportSequences sequences;
+    EXPECT_CALL(*m_audioEngine, startTransport(_, _, _, _, _, _))
+    .WillOnce(DoAll(SaveArg<0>(&sequences), Return(1)));
+
+    //! [WHEN] Lead-in recording is initiated
+    muse::Ret ret = m_record->leadInRecording();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] Only the track recorded into plays, and only during the lead-in time
+    EXPECT_TRUE(plays(sequences, armedTrack));
+    EXPECT_FALSE(plays(sequences, otherTrack));
+    ASSERT_EQ(sequences.playbackSequences.size(), 1u);
+    ASSERT_EQ(sequences.leadInTimeSequences.size(), 1u);
+    EXPECT_EQ(sequences.leadInTimeSequences.front(), sequences.playbackSequences.front());
+}
+
+TEST_F(Au3RecordTests, RecordingWithoutSelectedTracksGoesIntoTheFocusedTrack)
+{
+    //! [GIVEN] Two tracks, none selected, the second one focused
+    addTrack(1, false);
+    Au3WaveTrack* focused = addTrack(1, false);
+    focusTrack(focused);
+
+    //! [WHEN] Recording is initiated
+    muse::Ret ret = m_record->start();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] It records into the focused track, without adding a track
+    EXPECT_EQ(recordedTrackIds(), std::vector<trackedit::TrackId> { trackedit::TrackId(focused->GetId()) });
+    EXPECT_EQ(Au3TrackList::Get(projectRef()).Any<Au3WaveTrack>().size(), 2u);
+}
+
+TEST_F(Au3RecordTests, RecordingGoesIntoTheSelectedTrackRatherThanTheFocusedOne)
+{
+    //! [GIVEN] A selected track and another, focused track
+    Au3WaveTrack* selected = addTrack(1, true);
+    Au3WaveTrack* focused = addTrack(1, false);
+    focusTrack(focused);
+
+    //! [WHEN] Recording is initiated
+    muse::Ret ret = m_record->start();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] It records into the selected track
+    EXPECT_EQ(recordedTrackIds(), std::vector<trackedit::TrackId> { trackedit::TrackId(selected->GetId()) });
+}
+
+TEST_F(Au3RecordTests, RecordingWithoutSelectedOrFocusedTrackGoesIntoANewTrack)
+{
+    //! [GIVEN] A track that is neither selected nor focused
+    Au3WaveTrack* existing = addTrack(1, false);
+
+    //! [WHEN] Recording is initiated
+    muse::Ret ret = m_record->start();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] It records into a new track
+    const auto recorded = recordedTrackIds();
+    ASSERT_EQ(recorded.size(), 1u);
+    EXPECT_NE(recorded.front(), trackedit::TrackId(existing->GetId()));
+    EXPECT_EQ(Au3TrackList::Get(projectRef()).Any<Au3WaveTrack>().size(), 2u);
+}
+
+TEST_F(Au3RecordTests, RecordingWithMoreInputChannelsThanTheFocusedTrackGoesIntoIt)
+{
+    //! [GIVEN] Four input channels and a focused stereo track, no track selected
+    setInputChannels(4);
+    Au3WaveTrack* focused = addTrack(2, false);
+    focusTrack(focused);
+
+    //! [WHEN] Recording is initiated
+    muse::Ret ret = m_record->start();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] It records the first input channels into the focused track
+    EXPECT_EQ(recordedTrackIds(), std::vector<trackedit::TrackId> { trackedit::TrackId(focused->GetId()) });
+}
+
+TEST_F(Au3RecordTests, StereoInputIntoTheFocusedMonoTrackRecordsIntoIt)
+{
+    //! [GIVEN] A stereo input and a focused mono track, no track selected
+    setInputChannels(2);
+    Au3WaveTrack* focused = addTrack(1, false);
+    focusTrack(focused);
+
+    //! [WHEN] Recording is initiated
+    muse::Ret ret = m_record->start();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] The focused track records, without adding a track
+    EXPECT_EQ(recordedTrackIds(), std::vector<trackedit::TrackId> { idOf(focused) });
+    EXPECT_EQ(Au3TrackList::Get(projectRef()).Any<Au3WaveTrack>().size(), 1u);
+}
+
+TEST_F(Au3RecordTests, LeadInRecordingWithoutSelectedTracksGoesIntoTheFocusedTrack)
+{
+    //! [GIVEN] Two tracks, none selected, the second one focused, and the playhead at 8s
+    addTrack(1, false);
+    Au3WaveTrack* focused = addTrack(1, false);
+    focusTrack(focused);
+    ON_CALL(*m_playbackState, playbackPosition())
+    .WillByDefault(Return(muse::secs_t(8.0)));
+
+    TransportSequences sequences;
+    EXPECT_CALL(*m_audioEngine, startTransport(_, _, _, _, _, _))
+    .WillOnce(DoAll(SaveArg<0>(&sequences), Return(1)));
+
+    //! [WHEN] Lead-in recording is initiated
+    muse::Ret ret = m_record->leadInRecording();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] It records into the focused track
+    ASSERT_EQ(sequences.captureSequences.size(), 1u);
+    EXPECT_EQ(sequences.captureSequences.front()->GetRecordableSequenceId(), idOf(focused));
+}
+
+TEST_F(Au3RecordTests, LeadInRecordingReportsTheFocusedTrackAsRecordedInto)
+{
+    //! [GIVEN] Two tracks, none selected, the second one focused, and the playhead at 8s
+    addTrack(1, false);
+    Au3WaveTrack* focused = addTrack(1, false);
+    focusTrack(focused);
+    ON_CALL(*m_playbackState, playbackPosition())
+    .WillByDefault(Return(muse::secs_t(8.0)));
+
+    //! [WHEN] Lead-in recording is initiated
+    muse::Ret ret = m_record->leadInRecording();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] The focused track is reported as recorded into
+    EXPECT_EQ(m_record->recordingTrackIds(), std::vector<trackedit::TrackId> { idOf(focused) });
+}
+
+TEST_F(Au3RecordTests, RecordingIntoANewTrackReportsItAsRecordedInto)
+{
+    //! [GIVEN] A track that is neither selected nor focused
+    Au3WaveTrack* existing = addTrack(1, false);
+
+    //! [WHEN] Recording is initiated
+    muse::Ret ret = m_record->start();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] The new track is reported as recorded into
+    const auto reported = m_record->recordingTrackIds();
+    ASSERT_EQ(reported.size(), 1u);
+    EXPECT_NE(reported.front(), idOf(existing));
+    EXPECT_EQ(reported, recordedTrackIds());
+}
+
+TEST_F(Au3RecordTests, RecordingWithMoreInputChannelsThanTheSelectedTracksGoesIntoThem)
+{
+    //! [GIVEN] Four input channels and three selected mono tracks
+    setInputChannels(4);
+    const std::vector<trackedit::TrackId> selected {
+        trackedit::TrackId(addTrack(1, true)->GetId()),
+        trackedit::TrackId(addTrack(1, true)->GetId()),
+        trackedit::TrackId(addTrack(1, true)->GetId()),
+    };
+
+    //! [WHEN] Recording is initiated
+    muse::Ret ret = m_record->start();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] It records into the three selected tracks, without adding a track
+    EXPECT_EQ(recordedTrackIds(), selected);
+    EXPECT_EQ(Au3TrackList::Get(projectRef()).Any<Au3WaveTrack>().size(), 3u);
+}
+
+TEST_F(Au3RecordTests, MonoInputIntoTwoSelectedMonoTracksRecordsOnlyTheFirst)
+{
+    //! [GIVEN] A mono input and two selected mono tracks
+    setInputChannels(1);
+    Au3WaveTrack* first = addTrack(1, true);
+    addTrack(1, true);
+
+    //! [WHEN] Recording is initiated
+    muse::Ret ret = m_record->start();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] Only the first track records
+    EXPECT_EQ(recordedTrackIds(), std::vector<trackedit::TrackId> { idOf(first) });
+}
+
+TEST_F(Au3RecordTests, StereoInputIntoTwoSelectedMonoTracksRecordsBoth)
+{
+    //! [GIVEN] A stereo input and two selected mono tracks
+    setInputChannels(2);
+    Au3WaveTrack* first = addTrack(1, true);
+    Au3WaveTrack* second = addTrack(1, true);
+
+    //! [WHEN] Recording is initiated
+    muse::Ret ret = m_record->start();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] Both tracks record, in track order
+    EXPECT_EQ(recordedTrackIds(), (std::vector<trackedit::TrackId> { idOf(first), idOf(second) }));
+}
+
+TEST_F(Au3RecordTests, StereoInputIntoOneSelectedMonoTrackRecordsIntoIt)
+{
+    //! [GIVEN] A stereo input and one selected mono track
+    setInputChannels(2);
+    Au3WaveTrack* track = addTrack(1, true);
+
+    //! [WHEN] Recording is initiated
+    muse::Ret ret = m_record->start();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] The mono track records, without adding a track
+    EXPECT_EQ(recordedTrackIds(), std::vector<trackedit::TrackId> { idOf(track) });
+    EXPECT_EQ(Au3TrackList::Get(projectRef()).Any<Au3WaveTrack>().size(), 1u);
+}
+
+TEST_F(Au3RecordTests, MonoInputIntoASelectedStereoTrackRecordsIntoIt)
+{
+    //! [GIVEN] A mono input and one selected stereo track
+    setInputChannels(1);
+    Au3WaveTrack* track = addTrack(2, true);
+
+    //! [WHEN] Recording is initiated
+    muse::Ret ret = m_record->start();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] The stereo track records
+    EXPECT_EQ(recordedTrackIds(), std::vector<trackedit::TrackId> { idOf(track) });
+}
+
+TEST_F(Au3RecordTests, StereoInputIntoASelectedStereoTrackRecordsIntoIt)
+{
+    //! [GIVEN] A stereo input and one selected stereo track
+    setInputChannels(2);
+    Au3WaveTrack* track = addTrack(2, true);
+
+    //! [WHEN] Recording is initiated
+    muse::Ret ret = m_record->start();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] The stereo track records
+    EXPECT_EQ(recordedTrackIds(), std::vector<trackedit::TrackId> { idOf(track) });
+}
+
+TEST_F(Au3RecordTests, StereoInputIntoThreeSelectedMonoTracksRecordsTheFirstTwo)
+{
+    //! [GIVEN] A stereo input and three selected mono tracks
+    setInputChannels(2);
+    Au3WaveTrack* first = addTrack(1, true);
+    Au3WaveTrack* second = addTrack(1, true);
+    addTrack(1, true);
+
+    //! [WHEN] Recording is initiated
+    muse::Ret ret = m_record->start();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] The first two tracks record, the third gets nothing
+    EXPECT_EQ(recordedTrackIds(), (std::vector<trackedit::TrackId> { idOf(first), idOf(second) }));
+}
+
+TEST_F(Au3RecordTests, StereoInputPrefersASelectedStereoTrackOverAPrecedingMonoTrack)
+{
+    //! [GIVEN] A stereo input, and a selected mono track followed by a selected stereo track
+    setInputChannels(2);
+    addTrack(1, true);
+    Au3WaveTrack* stereo = addTrack(2, true);
+
+    //! [WHEN] Recording is initiated
+    muse::Ret ret = m_record->start();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] Only the stereo track records
+    EXPECT_EQ(recordedTrackIds(), std::vector<trackedit::TrackId> { idOf(stereo) });
+}
+
+TEST_F(Au3RecordTests, MoreSelectedTracksThanInputsRecordsTheFirstTracks)
+{
+    //! [GIVEN] Four input channels and six selected mono tracks
+    setInputChannels(4);
+    std::vector<trackedit::TrackId> tracks;
+    for (int i = 0; i < 6; ++i) {
+        tracks.push_back(idOf(addTrack(1, true)));
+    }
+
+    //! [WHEN] Recording is initiated
+    muse::Ret ret = m_record->start();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] The first four tracks record, the others get nothing
+    EXPECT_EQ(recordedTrackIds(), std::vector<trackedit::TrackId>(tracks.begin(), tracks.begin() + 4));
+}
+
+TEST_F(Au3RecordTests, MoreInputsThanTrackChannelsRecordsIntoAllSelectedTracks)
+{
+    //! [GIVEN] Four input channels, and a selected stereo track and a selected mono track
+    setInputChannels(4);
+    Au3WaveTrack* stereo = addTrack(2, true);
+    Au3WaveTrack* mono = addTrack(1, true);
+
+    //! [WHEN] Recording is initiated
+    muse::Ret ret = m_record->start();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] Both tracks record, in track order
+    EXPECT_EQ(recordedTrackIds(), (std::vector<trackedit::TrackId> { idOf(stereo), idOf(mono) }));
+}
+
+TEST_F(Au3RecordTests, RecordingFollowsTrackOrderRatherThanSelectionOrder)
+{
+    //! [GIVEN] A stereo input and two mono tracks, the second one selected first
+    setInputChannels(2);
+    Au3WaveTrack* first = addTrack(1, false);
+    Au3WaveTrack* second = addTrack(1, false);
+    second->SetSelected(true);
+    first->SetSelected(true);
+
+    //! [WHEN] Recording is initiated
+    muse::Ret ret = m_record->start();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] The tracks record in track order
+    EXPECT_EQ(recordedTrackIds(), (std::vector<trackedit::TrackId> { idOf(first), idOf(second) }));
+}
+
+TEST_F(Au3RecordTests, StereoInputWithoutSelectedOrFocusedTrackGoesIntoANewStereoTrack)
+{
+    //! [GIVEN] A stereo input and no tracks
+    setInputChannels(2);
+
+    //! [WHEN] Recording is initiated
+    muse::Ret ret = m_record->start();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] It records into one new stereo track
+    EXPECT_EQ(recordedTrackChannels(), std::vector<size_t> { 2 });
+}
+
+TEST_F(Au3RecordTests, MultichannelInputWithoutSelectedOrFocusedTrackGoesIntoNewMonoTracks)
+{
+    //! [GIVEN] Three input channels and no tracks
+    setInputChannels(3);
+
+    //! [WHEN] Recording is initiated
+    muse::Ret ret = m_record->start();
+    EXPECT_TRUE(ret);
+
+    //! [THEN] It records into three new mono tracks
+    EXPECT_EQ(recordedTrackChannels(), (std::vector<size_t> { 1, 1, 1 }));
+}
+
+TEST_F(Au3RecordTests, SelectedTracksWithDifferentRatesAreNotRecorded)
+{
+    //! [GIVEN] Two selected tracks with different rates
+    addTrack(1, true);
+    addTrack(1, true)->SetRate(TEST_SAMPLE_RATE * 2);
+
+    //! [WHEN] Recording is initiated
+    //! [THEN] It is refused
+    muse::Ret ret = m_record->start();
+    EXPECT_FALSE(ret);
+    EXPECT_TRUE(recordedTrackIds().empty());
+}
+}

@@ -1,0 +1,9 @@
+[submodule "third_party/mixxx"]
+	path = third_party/mixxx
+	url = https://github.com/mixxxdj/mixxx.git
+[submodule "third_party/audacity"]
+	path = third_party/audacity
+	url = https://github.com/audacity/audacity.git
+[submodule "third_party/rodey"]
+	path = third_party/rodey
+	url = https://github.com/seanheiney/rodey.git
