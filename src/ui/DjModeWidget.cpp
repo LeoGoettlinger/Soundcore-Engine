@@ -103,14 +103,10 @@ void DjModeWidget::setupMenuBar()
     fileMenu->addAction(tr("&Load Track..."), this, [this]() {
         QString file = QFileDialog::getOpenFileName(this, tr("Load Track"),
             QString(), tr("Audio Files (*.mp3 *.wav *.flac *.ogg *.aac)"));
-        if (!file.isEmpty()) {
-            // Load to first stopped deck
-            for (int i = 1; i <= 4; ++i) {
-                if (!m_mixxx || !m_mixxx->volume(i)) { // simplified check
-                    if (m_mixxx) m_mixxx->loadTrack(i, file);
-                    break;
-                }
-            }
+        if (!file.isEmpty() && m_mixxx) {
+            static int nextDeck = 1;
+            m_mixxx->loadTrack(nextDeck, file);
+            nextDeck = (nextDeck % 4) + 1;
         }
     });
     fileMenu->addSeparator();
@@ -382,14 +378,10 @@ void DjModeWidget::onLibraryTrackDoubleClicked(const QModelIndex& index)
     QString title = m_trackModel->data(m_trackModel->index(index.row(), 0)).toString();
     QString artist = m_trackModel->data(m_trackModel->index(index.row(), 1)).toString();
 
-    // Find first available deck
-    for (int i = 1; i <= 4; ++i) {
-        if (!m_mixxx->volume(i)) { // simplified
-            QString dummyPath = QString("/music/%1 - %2.mp3").arg(artist, title);
-            m_mixxx->loadTrack(i, dummyPath);
-            break;
-        }
-    }
+    static int nextDeck = 1;
+    QString dummyPath = QString("/music/%1 - %2.mp3").arg(artist, title);
+    m_mixxx->loadTrack(nextDeck, dummyPath);
+    nextDeck = (nextDeck % 4) + 1;
 }
 
 void DjModeWidget::onRecordButtonClicked()

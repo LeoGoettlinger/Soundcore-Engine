@@ -1,6 +1,8 @@
 #pragma once
 
 #include <QObject>
+#include <QVector>
+#include <QDateTime>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QJsonDocument>

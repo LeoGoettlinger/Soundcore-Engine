@@ -36,22 +36,19 @@ TrackHeaderWidget::~TrackHeaderWidget() = default;
 
 void TrackHeaderWidget::setTrackCount(int count)
 {
-    // Clear existing
-    qDeleteAll(m_armButtons);
-    qDeleteAll(m_muteButtons);
-    qDeleteAll(m_soloButtons);
-    qDeleteAll(m_monitorCombos);
-    qDeleteAll(m_nameLabels);
+    // Clear tracking lists (widgets are owned by layout/container)
     m_armButtons.clear();
     m_muteButtons.clear();
     m_soloButtons.clear();
     m_monitorCombos.clear();
     m_nameLabels.clear();
 
-    // Remove stretch
+    // Remove all items and widgets cleanly
     QLayoutItem* item;
     while ((item = m_layout->takeAt(0)) != nullptr) {
-        if (item->widget()) item->widget()->deleteLater();
+        if (item->widget()) {
+            delete item->widget();
+        }
         delete item;
     }
 

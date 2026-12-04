@@ -7,15 +7,14 @@ ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y \
     cmake ninja-build \
     g++ gcc \
-    qt6-base-dev qt6-declarative-dev qt6-multimedia-dev qt6-tools-dev \
-    libportaudio2 libportaudio-dev \
+    qt6-base-dev qt6-multimedia-dev qt6-tools-dev \
+    libportaudio2 portaudio19-dev \
     libusb-1.0-0-dev \
     libhidapi-dev \
-    libffmpeg-dev \
+    libavformat-dev libavcodec-dev libavutil-dev libswresample-dev \
     libsqlite3-dev \
     libsoxr-dev \
     libjack-jackd2-dev \
-    libvamp-hostsdk3v5-dev \
     git \
     pkg-config \
     python3 \
@@ -40,15 +39,14 @@ ARG DEBIAN_FRONTEND=noninteractive
 
 # Install runtime dependencies
 RUN apt-get update && apt-get install -y \
-    qt6-base-dev qt6-declarative-dev qt6-multimedia-dev \
+    libqt6widgets6 libqt6multimedia6 libqt6sql6 libqt6sql6-sqlite libqt6network6 \
     libportaudio2 \
     libusb-1.0-0 \
     libhidapi-hidraw0 \
-    libffmpeg7 \
+    libavformat60 libavcodec60 libavutil58 libswresample4 \
     libsqlite3-0 \
     libsoxr0 \
     libjack-jackd2-0 \
-    libvamp-hostsdk3v5 \
     libgl1 \
     libxcb-cursor0 \
     libxcb-icccm4 \

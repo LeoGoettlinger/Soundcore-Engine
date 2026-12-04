@@ -10,6 +10,7 @@
 #include <QPushButton>
 #include <QMap>
 #include <QVector>
+#include <QTabWidget>
 
 class MixxxIntegration;
 

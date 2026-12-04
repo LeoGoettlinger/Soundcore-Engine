@@ -147,7 +147,7 @@ QMap<QString, QVariant> SettingsManager::mixcastRouting() const
 {
     QMutexLocker locker(&m_mutex);
     QVariant value = m_settings->value(kMixcastRouting);
-    if (value.type() == QVariant::Map) {
+    if (value.typeId() == QMetaType::QVariantMap) {
         return value.toMap();
     }
     return QMap<QString, QVariant>();

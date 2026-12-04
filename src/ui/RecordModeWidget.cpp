@@ -55,29 +55,24 @@ void RecordModeWidget::setupUi()
     mainLayout->setMenuBar(m_menuBar);
     mainLayout->addWidget(m_toolBar);
 
-    // Main splitter: Track headers (left) | Timeline (center) | Mixer (right)
+    // Main splitter: Track headers (left) | Timeline (center)
     auto* mainSplitter = new QSplitter(Qt::Horizontal);
     mainLayout->addWidget(mainSplitter, 1);
 
-    // Left: Track headers
-    setupTrackHeaders();
-    mainSplitter->addWidget(m_trackHeader);
-
-    // Center: Timeline
+    // Center first (initializes m_trackModel before createTrack)
     setupTimeline();
+    setupTrackHeaders();
+
+    mainSplitter->addWidget(m_trackHeader);
     mainSplitter->addWidget(m_timelineArea);
 
-    // Right: Mixer
-    setupMixer();
-    mainSplitter->addWidget(m_mixerArea);
-
-    mainSplitter->setSizes({200, 1000, 350});
+    mainSplitter->setSizes({200, 1000});
     mainSplitter->setCollapsible(0, true);
-    mainSplitter->setCollapsible(2, true);
 
-    // Bottom: Transport bar
+    // Bottom: Mixer & Transport bar
+    setupMixer();
     setupTransport();
-    mainLayout->addWidget(m_mixerArea); // Reuse m_mixerArea for transport? No, create separate
+    mainLayout->addWidget(m_mixerArea);
 }
 
 void RecordModeWidget::setupMenuBar()
@@ -378,7 +373,7 @@ void RecordModeWidget::onRecordClicked()
             }
         }
 
-        if (!anyArmed) {
+        if (!anyArmed && !m_trackArms.isEmpty()) {
             // Auto-arm first track
             m_trackArms[0]->setChecked(true);
         }

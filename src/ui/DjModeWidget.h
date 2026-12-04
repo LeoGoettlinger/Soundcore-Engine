@@ -14,6 +14,7 @@
 #include <QTabWidget>
 #include <QMenuBar>
 #include <QToolBar>
+#include <QLineEdit>
 
 class MixxxIntegration;
 class WaveformWidget;

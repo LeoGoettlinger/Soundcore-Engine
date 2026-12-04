@@ -82,12 +82,10 @@ private:
     Mode m_mode = Mode::DJ;
     Backend m_backend = Backend::PortAudio;
     PaStream* m_stream = nullptr;
-    PaStreamParameters m_inputParams;
-    PaStreamParameters m_outputParams;
+    PaStreamParameters m_inputParams{};
+    PaStreamParameters m_outputParams{};
     double m_sampleRate = 48000.0;
     int m_bufferSize = 256;
-    QMap<int, AudioClient> m_clients;
-    QMutex m_clientsMutex;
     int m_nextClientId = 1;
 
     static int paCallback(const void* input, void* output,

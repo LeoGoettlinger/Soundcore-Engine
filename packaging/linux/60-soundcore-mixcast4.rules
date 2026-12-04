@@ -1,0 +1,6 @@
+# TASCAM Mixcast 4 USB HID access for audio/plugdev users
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="16d0", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="16d0", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+# RODE devices (chipset compatibility)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="19f7", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="19f7", MODE="0660", GROUP="plugdev", TAG+="uaccess"

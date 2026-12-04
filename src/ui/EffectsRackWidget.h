@@ -9,6 +9,7 @@
 #include <QLabel>
 #include <QPushButton>
 #include <QMap>
+#include <QVector>
 
 class EffectsRackWidget : public QWidget
 {

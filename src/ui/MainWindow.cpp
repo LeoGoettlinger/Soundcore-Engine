@@ -20,6 +20,11 @@
 #include <QCloseEvent>
 #include <QTimer>
 #include <QDebug>
+#include <QDesktopServices>
+#include <QUrl>
+#include <QStyle>
+#include <QApplication>
+#include <QFile>
 
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent)
@@ -36,11 +41,6 @@ MainWindow::MainWindow(QWidget* parent)
     // Initialize integrations
     m_mixxxIntegration->initialize();
     m_audacityIntegration->initialize();
-    m_mixcastManager->initialize();
-
-    // Initialize streaming
-    SpotifyManager::instance().initialize();
-    TidalManager::instance().initialize();
 
     // Create mode widgets
     m_djWidget = new DjModeWidget(m_mixxxIntegration);
@@ -109,10 +109,6 @@ MainWindow::~MainWindow()
 {
     saveSettings();
 
-    // Cleanup
-    m_audioEngine->shutdown();
-    m_mixcastManager->shutdown();
-
     if (m_mixxxIntegration) {
         m_mixxxIntegration->shutdown();
         delete m_mixxxIntegration;
@@ -121,9 +117,6 @@ MainWindow::~MainWindow()
         m_audacityIntegration->shutdown();
         delete m_audacityIntegration;
     }
-
-    SpotifyManager::instance().shutdown();
-    TidalManager::instance().shutdown();
 }
 
 void MainWindow::setupUi()
@@ -271,9 +264,10 @@ void MainWindow::loadSettings()
     // Theme
     QString theme = settings.theme();
     if (theme == "dark") {
-        qApp->setStyleSheet("..."); // Would load dark theme
-    } else if (theme == "light") {
-        qApp->setStyleSheet("..."); // Would load light theme
+        QFile qssFile(":/themes/dark.qss");
+        if (qssFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            qApp->setStyleSheet(QString::fromUtf8(qssFile.readAll()));
+        }
     }
 }
 

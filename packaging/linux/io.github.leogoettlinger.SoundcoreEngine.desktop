@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Soundcore Engine
+GenericName=DJ & Multi-Track Recording Studio
+Comment=Professional DJ + Recording Hybrid Application with Mixcast 4 integration
+Exec=SoundcoreEngine %F
+Icon=io.github.leogoettlinger.SoundcoreEngine
+Terminal=false
+Categories=AudioVideo;Audio;Mixer;Recorder;
+Keywords=DJ;Audio;Recording;Mixxx;Audacity;Mixcast;
+StartupWMClass=SoundcoreEngine

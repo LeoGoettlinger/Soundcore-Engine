@@ -13,6 +13,7 @@ struct AudioEngine::Impl {
     QMutex clientsMutex;
     RingBuffer* mixBuffer = nullptr;
     SampleRateConverter* src = nullptr;
+    bool initialized = false;
     bool running = false;
 };
 
@@ -24,6 +25,8 @@ AudioEngine& AudioEngine::instance()
 
 AudioEngine::AudioEngine() : pimpl(std::make_unique<Impl>())
 {
+    m_inputParams.device = paNoDevice;
+    m_outputParams.device = paNoDevice;
 }
 
 AudioEngine::~AudioEngine()
@@ -33,6 +36,9 @@ AudioEngine::~AudioEngine()
 
 bool AudioEngine::initialize(Backend backend)
 {
+    if (pimpl->initialized)
+        return true;
+
     m_backend = backend;
 
     PaError err = Pa_Initialize();
@@ -41,10 +47,15 @@ bool AudioEngine::initialize(Backend backend)
         return false;
     }
 
+    pimpl->initialized = true;
+    pimpl->inputDevices.clear();
+    pimpl->outputDevices.clear();
+
     // Enumerate devices
     int numDevices = Pa_GetDeviceCount();
     for (int i = 0; i < numDevices; ++i) {
         const PaDeviceInfo* info = Pa_GetDeviceInfo(i);
+        if (!info) continue;
         AudioDevice device;
         device.id = QString("pa_%1").arg(i);
         device.name = QString::fromUtf8(info->name);
@@ -88,6 +99,9 @@ bool AudioEngine::initialize(Backend backend)
 
 void AudioEngine::shutdown()
 {
+    if (!pimpl->initialized)
+        return;
+
     stopProcessing();
 
     if (m_stream) {
@@ -96,6 +110,7 @@ void AudioEngine::shutdown()
     }
 
     Pa_Terminate();
+    pimpl->initialized = false;
 
     delete pimpl->mixBuffer;
     pimpl->mixBuffer = nullptr;
@@ -117,23 +132,31 @@ QVector<AudioDevice> AudioEngine::getOutputDevices() const
 
 bool AudioEngine::setInputDevice(const QString& deviceId)
 {
+    if (deviceId.isEmpty())
+        return false;
+
     bool found = false;
     for (const auto& dev : pimpl->inputDevices) {
         if (dev.id == deviceId) {
             // Find PortAudio device index by name
             int numDevices = Pa_GetDeviceCount();
+            PaDeviceIndex matchedIdx = paNoDevice;
             for (int i = 0; i < numDevices; ++i) {
                 const PaDeviceInfo* info = Pa_GetDeviceInfo(i);
                 if (info && QString::fromUtf8(info->name) == dev.name) {
-                    m_inputParams.device = i;
+                    matchedIdx = i;
                     break;
                 }
             }
-            m_inputParams.channelCount = std::min(dev.maxInputChannels, 14);
-            m_inputParams.sampleFormat = paFloat32;
-            m_inputParams.suggestedLatency = Pa_GetDeviceInfo(m_inputParams.device)->defaultLowInputLatency;
-            m_inputParams.hostApiSpecificStreamInfo = nullptr;
-            found = true;
+            const PaDeviceInfo* matchedInfo = (matchedIdx != paNoDevice) ? Pa_GetDeviceInfo(matchedIdx) : nullptr;
+            if (matchedInfo) {
+                m_inputParams.device = matchedIdx;
+                m_inputParams.channelCount = std::min(dev.maxInputChannels, 14);
+                m_inputParams.sampleFormat = paFloat32;
+                m_inputParams.suggestedLatency = matchedInfo->defaultLowInputLatency;
+                m_inputParams.hostApiSpecificStreamInfo = nullptr;
+                found = true;
+            }
             break;
         }
     }
@@ -145,22 +168,30 @@ bool AudioEngine::setInputDevice(const QString& deviceId)
 
 bool AudioEngine::setOutputDevice(const QString& deviceId)
 {
+    if (deviceId.isEmpty())
+        return false;
+
     bool found = false;
     for (const auto& dev : pimpl->outputDevices) {
         if (dev.id == deviceId) {
             int numDevices = Pa_GetDeviceCount();
+            PaDeviceIndex matchedIdx = paNoDevice;
             for (int i = 0; i < numDevices; ++i) {
                 const PaDeviceInfo* info = Pa_GetDeviceInfo(i);
                 if (info && QString::fromUtf8(info->name) == dev.name) {
-                    m_outputParams.device = i;
+                    matchedIdx = i;
                     break;
                 }
             }
-            m_outputParams.channelCount = std::min(dev.maxOutputChannels, 2);
-            m_outputParams.sampleFormat = paFloat32;
-            m_outputParams.suggestedLatency = Pa_GetDeviceInfo(m_outputParams.device)->defaultLowOutputLatency;
-            m_outputParams.hostApiSpecificStreamInfo = nullptr;
-            found = true;
+            const PaDeviceInfo* matchedInfo = (matchedIdx != paNoDevice) ? Pa_GetDeviceInfo(matchedIdx) : nullptr;
+            if (matchedInfo) {
+                m_outputParams.device = matchedIdx;
+                m_outputParams.channelCount = std::min(dev.maxOutputChannels, 2);
+                m_outputParams.sampleFormat = paFloat32;
+                m_outputParams.suggestedLatency = matchedInfo->defaultLowOutputLatency;
+                m_outputParams.hostApiSpecificStreamInfo = nullptr;
+                found = true;
+            }
             break;
         }
     }

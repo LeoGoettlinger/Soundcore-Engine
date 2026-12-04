@@ -8,6 +8,7 @@
 #include <QVBoxLayout>
 #include <QCompleter>
 #include <QSortFilterProxyModel>
+#include <QItemSelection>
 
 class MixxxIntegration;
 

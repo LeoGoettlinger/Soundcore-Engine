@@ -8,6 +8,7 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QDebug>
+#include <QVariant>
 
 EffectsRackWidget::EffectsRackWidget(QWidget* parent)
     : QWidget(parent)

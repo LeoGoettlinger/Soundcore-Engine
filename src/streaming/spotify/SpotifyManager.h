@@ -3,6 +3,8 @@
 #include <QObject>
 #include <QString>
 #include <QMap>
+#include <QVector>
+#include <QDateTime>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QUrl>

@@ -5,6 +5,8 @@
 #include <QStringList>
 #include <QVector>
 #include <QMap>
+#include <QVariant>
+#include <memory>
 
 class AudacityIntegration : public QObject
 {

@@ -10,6 +10,7 @@
 #include <QStandardPaths>
 #include <QDebug>
 #include <QSplitter>
+#include <QDateTime>
 
 LibraryBrowser::LibraryBrowser(MixxxIntegration* mixxx, QWidget* parent)
     : QWidget(parent), m_mixxx(mixxx)

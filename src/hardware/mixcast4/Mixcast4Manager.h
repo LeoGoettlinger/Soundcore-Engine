@@ -3,6 +3,9 @@
 #include <QObject>
 #include <QMap>
 #include <QString>
+#include <QStringList>
+#include <QVariant>
+#include <memory>
 #include "Mixcast4HID.h"
 
 class Mixcast4Manager : public QObject
