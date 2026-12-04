@@ -49,12 +49,31 @@ jobs:
 
       - name: Configure CMake
         run: |
-          cmake -B build -G Ninja \
+          if ! cmake -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX=/usr
+            -DCMAKE_INSTALL_PREFIX=/usr > cmake_configure.log 2>&1; then
+            cat cmake_configure.log
+            LOG_TAIL=$(tail -n 80 cmake_configure.log)
+            LOG_TAIL="${LOG_TAIL//'%'/'%25'}"
+            LOG_TAIL="${LOG_TAIL//$'\n'/'%0A'}"
+            LOG_TAIL="${LOG_TAIL//$'\r'/''}"
+            echo "::error title=CMake Configure Failed::$LOG_TAIL"
+            exit 1
+          fi
+          cat cmake_configure.log
 
       - name: Build
-        run: cmake --build build --parallel "$(nproc)"
+        run: |
+          if ! cmake --build build --parallel "$(nproc)" > cmake_build.log 2>&1; then
+            cat cmake_build.log
+            LOG_TAIL=$(tail -n 80 cmake_build.log)
+            LOG_TAIL="${LOG_TAIL//'%'/'%25'}"
+            LOG_TAIL="${LOG_TAIL//$'\n'/'%0A'}"
+            LOG_TAIL="${LOG_TAIL//$'\r'/''}"
+            echo "::error title=Build Failed::$LOG_TAIL"
+            exit 1
+          fi
+          cat cmake_build.log
 
       - name: Create .deb package
         run: |
@@ -108,9 +127,18 @@ jobs:
 
       - name: Build Flatpak
         run: |
-          flatpak-builder --user --disable-rofiles-fuse --force-clean \
+          if ! flatpak-builder --user --disable-rofiles-fuse --force-clean \
             --repo=flatpak-repo build-flatpak \
-            packaging/flatpak/io.github.leogoettlinger.SoundcoreEngine.yml
+            packaging/flatpak/io.github.leogoettlinger.SoundcoreEngine.yml > flatpak_build.log 2>&1; then
+            cat flatpak_build.log
+            LOG_TAIL=$(tail -n 80 flatpak_build.log)
+            LOG_TAIL="${LOG_TAIL//'%'/'%25'}"
+            LOG_TAIL="${LOG_TAIL//$'\n'/'%0A'}"
+            LOG_TAIL="${LOG_TAIL//$'\r'/''}"
+            echo "::error title=Flatpak Build Failed::$LOG_TAIL"
+            exit 1
+          fi
+          cat flatpak_build.log
 
       - name: Create .flatpak bundle
         run: |
