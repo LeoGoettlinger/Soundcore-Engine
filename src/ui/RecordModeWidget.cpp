@@ -99,26 +99,10 @@ void RecordModeWidget::setupUi()
     m_effectsRack = new EffectsRackWidget(this);
     m_effectsRack->setMinimumWidth(220);
     m_effectsRack->setMaximumWidth(340);
-    connect(m_effectsRack, &EffectsRackWidget::effectAdded, this, [this](int track, int, const QString& fxId) {
+    connect(m_effectsRack, &EffectsRackWidget::effectApplied, this, [this](int, const QString& fxName, const QMap<QString, QVariant>& params) {
         if (!m_audacity) return;
-        static const QMap<QString, QString> fxMap = {
-            {"eq10", "Low Pass Filter"},
-            {"compressor", "Compressor"},
-            {"limiter", "Normalize"},
-            {"gate", "Noise Reduction"},
-            {"reverb", "Reverb"},
-            {"delay", "Delay"},
-            {"chorus", "Delay"},
-            {"flanger", "Delay"},
-            {"phaser", "Delay"},
-            {"filter", "Low Pass Filter"},
-            {"distortion", "Distortion"},
-            {"pitchshift", "Amplify"}
-        };
-        QString mapped = fxMap.value(fxId, "Normalize");
-        int targetTrack = track >= 0 ? track : m_selectedTrack;
-        if (m_audacity->applyEffect(targetTrack, mapped)) {
-            emit statusMessage(tr("Applied %1 to Track %2").arg(mapped).arg(targetTrack + 1));
+        if (m_audacity->applyEffect(m_selectedTrack, fxName, params)) {
+            emit statusMessage(tr("Applied %1 to Track %2").arg(fxName).arg(m_selectedTrack + 1));
         }
     });
 

@@ -1,4 +1,5 @@
 #include "MixcastPanel.h"
+#include "hardware/mixcast4/Mixcast4HID.h"
 #include "hardware/mixcast4/Mixcast4Manager.h"
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -9,7 +10,7 @@ MixcastPanel::MixcastPanel(QWidget* parent)
     : QDialog(parent)
 {
     setWindowTitle(tr("TASCAM Mixcast 4 Control Surface"));
-    setMinimumSize(640, 360);
+    setMinimumSize(780, 480);
     setupUi();
     refreshStatus();
 
@@ -34,19 +35,47 @@ void MixcastPanel::setupUi()
     topRow->addWidget(rescanBtn);
     mainLayout->addLayout(topRow);
 
-    // 4 Mic Strips
-    auto* stripsRow = new QHBoxLayout();
+    auto* bodyRow = new QHBoxLayout();
+
+    // 4 Mic Strips (Gain, Pan, 3-band EQ, Mute)
     for (int ch = 0; ch < 4; ++ch) {
         auto* grp = new QGroupBox(tr("Mic %1").arg(ch + 1), this);
         auto* v = new QVBoxLayout(grp);
 
+        auto* gainLbl = new QLabel(tr("Gain"), grp);
+        gainLbl->setAlignment(Qt::AlignHCenter);
+        v->addWidget(gainLbl);
+
         m_gains[ch] = new QSlider(Qt::Vertical, grp);
-        m_gains[ch]->setRange(0, 100);
-        m_gains[ch]->setValue(75);
+        m_gains[ch]->setRange(0, 150);
+        m_gains[ch]->setValue(100);
         connect(m_gains[ch], &QSlider::valueChanged, this, [ch](int val) {
             Mixcast4Manager::instance().setChannelStrip(ch, "gain", val / 100.0f);
         });
         v->addWidget(m_gains[ch], 1, Qt::AlignHCenter);
+
+        auto* eqRow = new QHBoxLayout();
+        for (const QString& key : {"eqHigh", "eqMid", "eqLow"}) {
+            auto* eq = new QSlider(Qt::Vertical, grp);
+            eq->setRange(0, 200);
+            eq->setValue(100);
+            eq->setFixedHeight(60);
+            eq->setToolTip(key);
+            connect(eq, &QSlider::valueChanged, this, [ch, key](int val) {
+                Mixcast4Manager::instance().setChannelStrip(ch, key, val / 100.0f);
+            });
+            eqRow->addWidget(eq);
+        }
+        v->addLayout(eqRow);
+
+        auto* pan = new QSlider(Qt::Horizontal, grp);
+        pan->setRange(-100, 100);
+        pan->setValue(0);
+        pan->setToolTip(tr("Pan"));
+        connect(pan, &QSlider::valueChanged, this, [ch](int val) {
+            Mixcast4Manager::instance().setChannelStrip(ch, "pan", val / 100.0f);
+        });
+        v->addWidget(pan);
 
         m_mutes[ch] = new QPushButton(tr("Mute"), grp);
         m_mutes[ch]->setCheckable(true);
@@ -54,9 +83,80 @@ void MixcastPanel::setupUi()
             Mixcast4Manager::instance().setChannelStrip(ch, "mute", on);
         });
         v->addWidget(m_mutes[ch]);
-        stripsRow->addWidget(grp);
+        bodyRow->addWidget(grp);
     }
-    mainLayout->addLayout(stripsRow, 1);
+
+    // Master & Monitor + Soundpads
+    auto* rightCol = new QVBoxLayout();
+
+    auto* monGrp = new QGroupBox(tr("Master & Monitor"), this);
+    auto* monLay = new QVBoxLayout(monGrp);
+
+    auto* mstRow = new QHBoxLayout();
+    mstRow->addWidget(new QLabel(tr("Master"), monGrp));
+    auto* mstGain = new QSlider(Qt::Horizontal, monGrp);
+    mstGain->setRange(0, 150);
+    mstGain->setValue(100);
+    connect(mstGain, &QSlider::valueChanged, this, [](int v) {
+        if (auto* hid = Mixcast4Manager::instance().hid()) hid->setMasterGain(v / 100.0f);
+    });
+    auto* mstMute = new QPushButton(tr("Mute"), monGrp);
+    mstMute->setCheckable(true);
+    connect(mstMute, &QPushButton::toggled, this, [](bool on) {
+        if (auto* hid = Mixcast4Manager::instance().hid()) hid->setMasterMute(on);
+    });
+    mstRow->addWidget(mstGain, 1);
+    mstRow->addWidget(mstMute);
+    monLay->addLayout(mstRow);
+
+    auto* monRow = new QHBoxLayout();
+    monRow->addWidget(new QLabel(tr("Monitor"), monGrp));
+    auto* monLvl = new QSlider(Qt::Horizontal, monGrp);
+    monLvl->setRange(0, 100);
+    monLvl->setValue(80);
+    connect(monLvl, &QSlider::valueChanged, this, [](int v) {
+        if (auto* hid = Mixcast4Manager::instance().hid()) hid->setMonitorLevel(v / 100.0f);
+    });
+    monRow->addWidget(monLvl, 1);
+    monLay->addLayout(monRow);
+
+    auto* monBtns = new QHBoxLayout();
+    auto* monMute = new QPushButton(tr("Mute"), monGrp);
+    monMute->setCheckable(true);
+    connect(monMute, &QPushButton::toggled, this, [](bool on) {
+        if (auto* hid = Mixcast4Manager::instance().hid()) hid->setMonitorMute(on);
+    });
+    auto* monMono = new QPushButton(tr("Mono"), monGrp);
+    monMono->setCheckable(true);
+    connect(monMono, &QPushButton::toggled, this, [](bool on) {
+        if (auto* hid = Mixcast4Manager::instance().hid()) hid->setMonitorMono(on);
+    });
+    auto* monDim = new QPushButton(tr("Dim"), monGrp);
+    monDim->setCheckable(true);
+    connect(monDim, &QPushButton::toggled, this, [](bool on) {
+        if (auto* hid = Mixcast4Manager::instance().hid()) hid->setMonitorDim(on);
+    });
+    monBtns->addWidget(monMute);
+    monBtns->addWidget(monMono);
+    monBtns->addWidget(monDim);
+    monLay->addLayout(monBtns);
+    rightCol->addWidget(monGrp);
+
+    auto* padGrp = new QGroupBox(tr("Soundpads"), this);
+    auto* padLay = new QHBoxLayout(padGrp);
+    for (int p = 0; p < 4; ++p) {
+        auto* padBtn = new QPushButton(tr("Pad %1").arg(p + 1), padGrp);
+        padBtn->setCheckable(true);
+        connect(padBtn, &QPushButton::toggled, this, [p](bool on) {
+            if (auto* hid = Mixcast4Manager::instance().hid()) hid->setSoundpadPlaying(p, on);
+        });
+        padLay->addWidget(padBtn);
+    }
+    rightCol->addWidget(padGrp);
+    rightCol->addStretch();
+
+    bodyRow->addLayout(rightCol, 1);
+    mainLayout->addLayout(bodyRow, 1);
 
     // Presets
     auto* presetRow = new QHBoxLayout();
