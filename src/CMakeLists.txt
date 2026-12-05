@@ -1,5 +1,7 @@
 # Core Library
 add_library(SoundcoreCore STATIC
+    core/audio/AudioDecoder.cpp
+    core/audio/AudioEncoder.cpp
     core/audio/AudioEngine.cpp
     core/audio/RingBuffer.cpp
     core/audio/SampleRateConverter.cpp
@@ -11,6 +13,7 @@ target_link_libraries(SoundcoreCore PUBLIC
     Qt6::Multimedia
     Qt6::Concurrent
     PkgConfig::PORTAUDIO
+    PkgConfig::FFMPEG
     PkgConfig::SOXR
     PkgConfig::SQLITE3
 )
@@ -20,7 +23,7 @@ target_include_directories(SoundcoreCore PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/core
 )
 
-# DJ Library (Mixxx Integration)
+# DJ Library
 add_library(SoundcoreDJ STATIC
     dj/MixxxIntegration.cpp
 )
@@ -37,7 +40,7 @@ target_include_directories(SoundcoreDJ PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/dj
 )
 
-# Recording Library (Audacity Integration)
+# Recording Library
 add_library(SoundcoreRecording STATIC
     recording/AudacityIntegration.cpp
 )
@@ -104,6 +107,9 @@ add_library(SoundcoreUI STATIC
     ui/TrackHeaderWidget.cpp
     ui/EffectsPanel.cpp
     ui/EffectsRackWidget.cpp
+    ui/SettingsDialog.cpp
+    ui/StreamingBrowser.cpp
+    ui/MixcastPanel.cpp
 )
 
 target_link_libraries(SoundcoreUI PUBLIC

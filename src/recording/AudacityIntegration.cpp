@@ -1,44 +1,228 @@
 #include "AudacityIntegration.h"
-#include <QDebug>
-#include <QFile>
-#include <QDir>
-#include <QStandardPaths>
+#include "core/audio/AudioDecoder.h"
+#include "core/audio/AudioEncoder.h"
+#include "core/audio/AudioEngine.h"
+#include <QByteArray>
 #include <QDateTime>
+#include <QDebug>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QSqlDatabase>
-#include <QSqlQuery>
 #include <QSqlError>
+#include <QSqlQuery>
+#include <QStandardPaths>
+#include <QTimer>
+#include <QUuid>
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+namespace {
+
+struct RecTrack {
+    QString name;
+    bool armed = false;
+    bool muted = false;
+    bool solo = false;
+    int monitorMode = 1; // 0=Off, 1=Auto, 2=On
+    float volume = 1.0f;
+    float pan = 0.0f;
+    int channels = 1;
+    int inputChannel = 0;
+    float lastLevel = 0.0f;
+    std::vector<float> samples; // interleaved stereo at project sampleRate
+};
+
+struct UndoSnapshot {
+    QVector<RecTrack> tracks;
+    double duration = 0.0;
+};
+
+static void applySimpleEffectToRange(std::vector<float>& samples,
+                                     size_t startFrame,
+                                     size_t endFrame,
+                                     int sampleRate,
+                                     const QString& effectName,
+                                     const QMap<QString, QVariant>& params)
+{
+    if (samples.empty() || startFrame >= endFrame)
+        return;
+
+    size_t totalFrames = samples.size() / 2;
+    endFrame = std::min(endFrame, totalFrames);
+    if (startFrame >= endFrame)
+        return;
+
+    size_t lenFrames = endFrame - startFrame;
+
+    if (effectName == "Normalize") {
+        float peak = 0.0f;
+        for (size_t f = startFrame; f < endFrame; ++f) {
+            peak = std::max(peak, std::abs(samples[f * 2]));
+            peak = std::max(peak, std::abs(samples[f * 2 + 1]));
+        }
+        if (peak > 1e-6f) {
+            float target = params.value("target", 0.95f).toFloat();
+            float gain = target / peak;
+            for (size_t f = startFrame; f < endFrame; ++f) {
+                samples[f * 2] = std::clamp(samples[f * 2] * gain, -1.0f, 1.0f);
+                samples[f * 2 + 1] = std::clamp(samples[f * 2 + 1] * gain, -1.0f, 1.0f);
+            }
+        }
+    } else if (effectName == "Amplify") {
+        float gain = params.value("gain", 1.5f).toFloat();
+        for (size_t f = startFrame; f < endFrame; ++f) {
+            samples[f * 2] = std::clamp(samples[f * 2] * gain, -1.0f, 1.0f);
+            samples[f * 2 + 1] = std::clamp(samples[f * 2 + 1] * gain, -1.0f, 1.0f);
+        }
+    } else if (effectName == "Fade In") {
+        for (size_t f = 0; f < lenFrames; ++f) {
+            float g = static_cast<float>(f) / static_cast<float>(std::max<size_t>(1, lenFrames - 1));
+            samples[(startFrame + f) * 2] *= g;
+            samples[(startFrame + f) * 2 + 1] *= g;
+        }
+    } else if (effectName == "Fade Out") {
+        for (size_t f = 0; f < lenFrames; ++f) {
+            float g = 1.0f - static_cast<float>(f) / static_cast<float>(std::max<size_t>(1, lenFrames - 1));
+            samples[(startFrame + f) * 2] *= g;
+            samples[(startFrame + f) * 2 + 1] *= g;
+        }
+    } else if (effectName == "Low Pass Filter" || effectName == "High Pass Filter") {
+        double cutoff = params.value("frequency", effectName == "Low Pass Filter" ? 1200.0 : 200.0).toDouble();
+        double dt = 1.0 / std::max(1, sampleRate);
+        double rc = 1.0 / (2.0 * M_PI * std::max(20.0, cutoff));
+        float alphaLP = static_cast<float>(dt / (rc + dt));
+        float alphaHP = static_cast<float>(rc / (rc + dt));
+        float prevInL = 0, prevInR = 0, prevOutL = 0, prevOutR = 0;
+        for (size_t f = startFrame; f < endFrame; ++f) {
+            float inL = samples[f * 2];
+            float inR = samples[f * 2 + 1];
+            if (effectName == "Low Pass Filter") {
+                prevOutL = prevOutL + alphaLP * (inL - prevOutL);
+                prevOutR = prevOutR + alphaLP * (inR - prevOutR);
+            } else {
+                prevOutL = alphaHP * (prevOutL + inL - prevInL);
+                prevOutR = alphaHP * (prevOutR + inR - prevInR);
+                prevInL = inL;
+                prevInR = inR;
+            }
+            samples[f * 2] = std::clamp(prevOutL, -1.0f, 1.0f);
+            samples[f * 2 + 1] = std::clamp(prevOutR, -1.0f, 1.0f);
+        }
+    } else if (effectName == "Delay" || effectName == "Reverb") {
+        size_t delayFrames = static_cast<size_t>(params.value("delaySec", effectName == "Delay" ? 0.25 : 0.06).toDouble() * sampleRate);
+        float fb = params.value("feedback", 0.35f).toFloat();
+        float mix = params.value("mix", 0.4f).toFloat();
+        if (delayFrames > 0 && delayFrames < lenFrames) {
+            std::vector<float> orig(samples.begin() + startFrame * 2, samples.begin() + endFrame * 2);
+            for (size_t f = delayFrames; f < lenFrames; ++f) {
+                float dL = orig[(f - delayFrames) * 2] * fb;
+                float dR = orig[(f - delayFrames) * 2 + 1] * fb;
+                orig[f * 2] += dL;
+                orig[f * 2 + 1] += dR;
+                samples[(startFrame + f) * 2] = std::clamp(samples[(startFrame + f) * 2] * (1.0f - mix) + orig[f * 2] * mix, -1.0f, 1.0f);
+                samples[(startFrame + f) * 2 + 1] = std::clamp(samples[(startFrame + f) * 2 + 1] * (1.0f - mix) + orig[f * 2 + 1] * mix, -1.0f, 1.0f);
+            }
+        }
+    } else if (effectName == "Compressor") {
+        float thresh = params.value("threshold", 0.4f).toFloat();
+        float ratio = std::max(1.0f, params.value("ratio", 4.0f).toFloat());
+        for (size_t f = startFrame; f < endFrame; ++f) {
+            for (int c = 0; c < 2; ++c) {
+                float s = samples[f * 2 + c];
+                float absS = std::abs(s);
+                if (absS > thresh) {
+                    float over = absS - thresh;
+                    float compressed = thresh + over / ratio;
+                    s = (s >= 0.0f ? compressed : -compressed);
+                }
+                samples[f * 2 + c] = std::clamp(s * 1.2f, -1.0f, 1.0f);
+            }
+        }
+    } else if (effectName == "Distortion") {
+        float drive = params.value("drive", 4.0f).toFloat();
+        for (size_t f = startFrame; f < endFrame; ++f) {
+            samples[f * 2] = std::tanh(samples[f * 2] * drive);
+            samples[f * 2 + 1] = std::tanh(samples[f * 2 + 1] * drive);
+        }
+    } else if (effectName == "Bitcrusher") {
+        float levels = std::pow(2.0f, params.value("bits", 6.0f).toFloat());
+        for (size_t f = startFrame; f < endFrame; ++f) {
+            samples[f * 2] = std::round(samples[f * 2] * levels) / levels;
+            samples[f * 2 + 1] = std::round(samples[f * 2 + 1] * levels) / levels;
+        }
+    } else if (effectName == "Noise Reduction" || effectName == "Gate") {
+        float gateThresh = params.value("threshold", 0.02f).toFloat();
+        for (size_t f = startFrame; f < endFrame; ++f) {
+            if (std::abs(samples[f * 2]) < gateThresh && std::abs(samples[f * 2 + 1]) < gateThresh) {
+                samples[f * 2] *= 0.1f;
+                samples[f * 2 + 1] *= 0.1f;
+            }
+        }
+    }
+}
+
+} // namespace
 
 struct AudacityIntegration::Impl {
     bool initialized = false;
+    int audioCallbackId = -1;
+    QMutex mutex;
     QString projectPath;
     int sampleRate = 48000;
     int projectChannels = 2;
 
-    struct Track {
-        QString name;
-        bool armed = false;
-        bool muted = false;
-        bool solo = false;
-        int monitorMode = 1; // 0=Off, 1=Auto, 2=On
-        float volume = 1.0f;
-        float pan = 0.0f;
-        int channels = 1;
-        // In real implementation: QVector<AudioClip> clips;
-    };
+    QVector<RecTrack> tracks;
+    QVector<UndoSnapshot> undoStack;
+    QVector<UndoSnapshot> redoStack;
+    std::vector<float> clipboardSamples;
 
-    QVector<Track> tracks;
+    int selectedTrack = 0;
+    double selectionStartNorm = 0.0;
+    double selectionEndNorm = 0.0;
+
     bool recording = false;
     bool playing = false;
-    double playheadPosition = 0.0;
-    double projectDuration = 0.0; // seconds
+    size_t playheadFrame = 0;
+    double projectDuration = 0.0;
+    float masterVolume = 1.0f;
+    std::atomic<float> masterL{0.0f};
+    std::atomic<float> masterR{0.0f};
 
-    // Database for AUP3 project format
+    QString dbConnName;
     QSqlDatabase db;
+    QTimer* uiTimer = nullptr;
+
+    void pushUndo()
+    {
+        UndoSnapshot snap;
+        snap.tracks = tracks;
+        snap.duration = projectDuration;
+        undoStack.append(std::move(snap));
+        if (undoStack.size() > 25)
+            undoStack.removeFirst();
+        redoStack.clear();
+    }
+
+    void recomputeDuration()
+    {
+        size_t maxFrames = 0;
+        for (const auto& t : tracks) {
+            maxFrames = std::max(maxFrames, t.samples.size() / 2);
+        }
+        projectDuration = sampleRate > 0 ? static_cast<double>(maxFrames) / sampleRate : 0.0;
+    }
 };
 
 AudacityIntegration::AudacityIntegration(QObject* parent)
     : QObject(parent), pimpl(std::make_unique<Impl>())
 {
+    pimpl->dbConnName = QString("AudacityProject_%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
 }
 
 AudacityIntegration::~AudacityIntegration()
@@ -46,25 +230,10 @@ AudacityIntegration::~AudacityIntegration()
     shutdown();
 }
 
-bool AudacityIntegration::initialize()
+static bool ensureSchema(QSqlDatabase& db)
 {
-    if (pimpl->initialized)
-        return true;
-
-    qInfo() << "Initializing Audacity integration...";
-
-    // Initialize SQLite for AUP3 project format
-    pimpl->db = QSqlDatabase::addDatabase("QSQLITE", "AudacityProject");
-    pimpl->db.setDatabaseName(":memory:"); // In-memory for now, file-based when saving
-
-    if (!pimpl->db.open()) {
-        qCritical() << "Failed to open SQLite database:" << pimpl->db.lastError().text();
-        return false;
-    }
-
-    // Create AUP3 schema tables (simplified)
-    QSqlQuery query(pimpl->db);
-    query.exec(R"(
+    QSqlQuery query(db);
+    bool ok = query.exec(R"(
         CREATE TABLE IF NOT EXISTS project (
             id INTEGER PRIMARY KEY,
             sample_rate INTEGER NOT NULL,
@@ -73,13 +242,13 @@ bool AudacityIntegration::initialize()
             modified_at TEXT NOT NULL
         )
     )");
-
-    query.exec(R"(
+    ok = ok && query.exec(R"(
         CREATE TABLE IF NOT EXISTS tracks (
             id INTEGER PRIMARY KEY,
             project_id INTEGER NOT NULL,
             name TEXT NOT NULL,
             channel_count INTEGER NOT NULL DEFAULT 1,
+            input_channel INTEGER NOT NULL DEFAULT 0,
             muted BOOLEAN NOT NULL DEFAULT 0,
             solo BOOLEAN NOT NULL DEFAULT 0,
             gain REAL NOT NULL DEFAULT 1.0,
@@ -87,29 +256,70 @@ bool AudacityIntegration::initialize()
             monitor_mode INTEGER NOT NULL DEFAULT 1,
             armed BOOLEAN NOT NULL DEFAULT 0,
             sequence_id INTEGER NOT NULL,
-            FOREIGN KEY(project_id) REFERENCES project(id)
+            audio_blob BLOB
         )
     )");
+    return ok;
+}
 
-    query.exec(R"(
-        CREATE TABLE IF NOT EXISTS clips (
-            id INTEGER PRIMARY KEY,
-            track_id INTEGER NOT NULL,
-            sequence_id INTEGER NOT NULL,
-            file_path TEXT,
-            start_offset REAL NOT NULL DEFAULT 0,
-            end_offset REAL NOT NULL DEFAULT 0,
-            track_offset REAL NOT NULL DEFAULT 0,
-            is_muted BOOLEAN NOT NULL DEFAULT 0,
-            FOREIGN KEY(track_id) REFERENCES tracks(id)
-        )
-    )");
+bool AudacityIntegration::initialize()
+{
+    if (pimpl->initialized)
+        return true;
 
-    // Initialize with empty project
-    createProject();
+    qInfo() << "Initializing Soundcore Recording Engine...";
+
+    double engineSr = AudioEngine::instance().sampleRate();
+    if (engineSr > 0.0) pimpl->sampleRate = static_cast<int>(engineSr);
+
+    pimpl->db = QSqlDatabase::addDatabase("QSQLITE", pimpl->dbConnName);
+    pimpl->db.setDatabaseName(":memory:");
+    if (!pimpl->db.open()) {
+        qWarning() << "SQLite in-memory open failed:" << pimpl->db.lastError().text();
+    } else {
+        ensureSchema(pimpl->db);
+    }
+
+    createProject(pimpl->sampleRate, 2);
+
+    pimpl->audioCallbackId = AudioEngine::instance().registerAudioCallback(
+        [this](const float* input, int inCh, float* output, int outCh, int frames, double sr) {
+            if (AudioEngine::instance().getMode() != AudioEngine::Mode::Recording)
+                return;
+            processAudio(input, inCh, output, outCh, frames, sr);
+        });
+
+    pimpl->uiTimer = new QTimer(this);
+    pimpl->uiTimer->setInterval(40); // 25Hz
+    connect(pimpl->uiTimer, &QTimer::timeout, this, [this]() {
+        double normPos = 0.0;
+        bool active = false;
+        QVector<float> levels;
+        {
+            QMutexLocker locker(&pimpl->mutex);
+            active = pimpl->playing || pimpl->recording;
+            if (pimpl->projectDuration > 0.0) {
+                normPos = std::clamp((static_cast<double>(pimpl->playheadFrame) / pimpl->sampleRate) / pimpl->projectDuration, 0.0, 1.0);
+            }
+            levels.reserve(pimpl->tracks.size());
+            for (int i = 0; i < pimpl->tracks.size(); ++i) {
+                levels.append(active ? pimpl->tracks[i].lastLevel : 0.0f);
+                if (!active) pimpl->tracks[i].lastLevel = 0.0f;
+            }
+        }
+        if (active) {
+            emit positionChanged(normPos);
+            for (int i = 0; i < levels.size(); ++i) {
+                emit levelMeterUpdate(i, levels[i]);
+            }
+            emit masterLevelsChanged(pimpl->masterL.load(std::memory_order_relaxed),
+                                     pimpl->masterR.load(std::memory_order_relaxed));
+        }
+    });
+    pimpl->uiTimer->start();
 
     pimpl->initialized = true;
-    qInfo() << "Audacity integration initialized";
+    qInfo() << "Soundcore Recording Engine initialized";
     return true;
 }
 
@@ -118,56 +328,129 @@ void AudacityIntegration::shutdown()
     if (!pimpl->initialized)
         return;
 
+    if (pimpl->uiTimer) {
+        pimpl->uiTimer->stop();
+        pimpl->uiTimer->deleteLater();
+        pimpl->uiTimer = nullptr;
+    }
+
+    if (pimpl->audioCallbackId != -1) {
+        AudioEngine::instance().unregisterAudioCallback(pimpl->audioCallbackId);
+        pimpl->audioCallbackId = -1;
+    }
+
     stopRecording();
     stop();
 
     if (pimpl->db.isOpen()) {
         pimpl->db.close();
     }
-    QSqlDatabase::removeDatabase("AudacityProject");
+    pimpl->db = QSqlDatabase();
+    QSqlDatabase::removeDatabase(pimpl->dbConnName);
 
     pimpl->initialized = false;
-    qInfo() << "Audacity integration shutdown";
+    qInfo() << "Soundcore Recording Engine shutdown";
 }
 
 bool AudacityIntegration::createProject(int sampleRate, int channels)
 {
-    pimpl->sampleRate = sampleRate;
-    pimpl->projectChannels = channels;
-    pimpl->tracks.clear();
-    pimpl->projectPath.clear();
-    pimpl->projectDuration = 0.0;
-    pimpl->playheadPosition = 0.0;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        pimpl->sampleRate = sampleRate > 0 ? sampleRate : 48000;
+        pimpl->projectChannels = channels > 0 ? channels : 2;
+        pimpl->tracks.clear();
+        pimpl->undoStack.clear();
+        pimpl->redoStack.clear();
+        pimpl->projectPath.clear();
+        pimpl->projectDuration = 0.0;
+        pimpl->playheadFrame = 0;
+        pimpl->recording = false;
+        pimpl->playing = false;
 
-    // Create default stereo track
-    addTrack(2);
-
-    // Save to database
-    QSqlQuery query(pimpl->db);
-    query.prepare("INSERT INTO project (sample_rate, channels, created_at, modified_at) VALUES (?, ?, ?, ?)");
-    query.addBindValue(sampleRate);
-    query.addBindValue(channels);
-    query.addBindValue(QDateTime::currentDateTime().toString(Qt::ISODate));
-    query.addBindValue(QDateTime::currentDateTime().toString(Qt::ISODate));
-    query.exec();
+        RecTrack t;
+        t.name = tr("Track 1");
+        t.channels = 2;
+        t.inputChannel = 0;
+        t.armed = true;
+        pimpl->tracks.append(t);
+    }
 
     emit projectCreated("");
+    emit trackAdded(0);
     return true;
 }
 
 bool AudacityIntegration::openProject(const QString& filePath)
 {
-    QFile file(filePath);
-    if (!file.exists()) {
+    if (!QFileInfo::exists(filePath)) {
         emit errorOccurred(tr("Project file not found: %1").arg(filePath));
         return false;
     }
 
-    // TODO: Implement AUP3 file reading
-    // For now, just create new project
-    createProject();
-    pimpl->projectPath = filePath;
+    QString tmpConn = QString("AudacityOpen_%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+    bool ok = false;
+    int sr = 48000;
+    int ch = 2;
+    QVector<RecTrack> loadedTracks;
+
+    {
+        QSqlDatabase openDb = QSqlDatabase::addDatabase("QSQLITE", tmpConn);
+        openDb.setDatabaseName(filePath);
+        if (openDb.open()) {
+            QSqlQuery pq(openDb);
+            if (pq.exec("SELECT sample_rate, channels FROM project LIMIT 1") && pq.next()) {
+                sr = pq.value(0).toInt();
+                ch = pq.value(1).toInt();
+            }
+
+            QSqlQuery tq(openDb);
+            if (tq.exec("SELECT name, channel_count, input_channel, muted, solo, gain, pan, monitor_mode, armed, audio_blob FROM tracks ORDER BY sequence_id ASC")) {
+                while (tq.next()) {
+                    RecTrack t;
+                    t.name = tq.value(0).toString();
+                    t.channels = tq.value(1).toInt();
+                    t.inputChannel = tq.value(2).toInt();
+                    t.muted = tq.value(3).toBool();
+                    t.solo = tq.value(4).toBool();
+                    t.volume = tq.value(5).toFloat();
+                    t.pan = tq.value(6).toFloat();
+                    t.monitorMode = tq.value(7).toInt();
+                    t.armed = tq.value(8).toBool();
+                    QByteArray blob = tq.value(9).toByteArray();
+                    if (!blob.isEmpty() && blob.size() % static_cast<int>(sizeof(float)) == 0) {
+                        t.samples.resize(static_cast<size_t>(blob.size()) / sizeof(float));
+                        std::memcpy(t.samples.data(), blob.constData(), static_cast<size_t>(blob.size()));
+                    }
+                    loadedTracks.append(std::move(t));
+                }
+                ok = true;
+            }
+            openDb.close();
+        }
+    }
+    QSqlDatabase::removeDatabase(tmpConn);
+
+    if (!ok) {
+        emit errorOccurred(tr("Failed to open AUP3 project file: %1").arg(filePath));
+        return false;
+    }
+
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        pimpl->sampleRate = sr > 0 ? sr : 48000;
+        pimpl->projectChannels = ch > 0 ? ch : 2;
+        pimpl->tracks = std::move(loadedTracks);
+        pimpl->undoStack.clear();
+        pimpl->redoStack.clear();
+        pimpl->projectPath = filePath;
+        pimpl->playheadFrame = 0;
+        pimpl->recomputeDuration();
+    }
+
     emit projectOpened(filePath);
+    for (int i = 0; i < trackCount(); ++i) {
+        emit trackWaveformChanged(i);
+    }
     return true;
 }
 
@@ -175,398 +458,594 @@ bool AudacityIntegration::saveProject(const QString& filePath)
 {
     QString path = filePath.isEmpty() ? pimpl->projectPath : filePath;
     if (path.isEmpty()) {
-        path = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation) +
-               "/SoundcoreProject_" + QDateTime::currentDateTime().toString("yyyyMMdd_hhmmss") + ".aup3";
+        QString docs = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+        QDir().mkpath(docs);
+        path = docs + "/SoundcoreProject_" + QDateTime::currentDateTime().toString("yyyyMMdd_hhmmss") + ".aup3";
     }
 
-    // TODO: Implement AUP3 file writing (SQLite database copy)
-    // For now, just update path
-    pimpl->projectPath = path;
+    QVector<RecTrack> copyTracks;
+    int sr = 48000;
+    int ch = 2;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        copyTracks = pimpl->tracks;
+        sr = pimpl->sampleRate;
+        ch = pimpl->projectChannels;
+    }
 
+    QString tmpConn = QString("AudacitySave_%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
+    bool ok = false;
+    {
+        QSqlDatabase saveDb = QSqlDatabase::addDatabase("QSQLITE", tmpConn);
+        saveDb.setDatabaseName(path);
+        if (saveDb.open()) {
+            ensureSchema(saveDb);
+            QSqlQuery q(saveDb);
+            q.exec("DELETE FROM tracks");
+            q.exec("DELETE FROM project");
+
+            q.prepare("INSERT INTO project (id, sample_rate, channels, created_at, modified_at) VALUES (1, ?, ?, ?, ?)");
+            q.addBindValue(sr);
+            q.addBindValue(ch);
+            QString now = QDateTime::currentDateTime().toString(Qt::ISODate);
+            q.addBindValue(now);
+            q.addBindValue(now);
+            ok = q.exec();
+
+            for (int i = 0; i < copyTracks.size() && ok; ++i) {
+                const auto& t = copyTracks[i];
+                QSqlQuery tq(saveDb);
+                tq.prepare("INSERT INTO tracks (project_id, name, channel_count, input_channel, muted, solo, gain, pan, monitor_mode, armed, sequence_id, audio_blob) "
+                           "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+                tq.addBindValue(t.name);
+                tq.addBindValue(t.channels);
+                tq.addBindValue(t.inputChannel);
+                tq.addBindValue(t.muted);
+                tq.addBindValue(t.solo);
+                tq.addBindValue(t.volume);
+                tq.addBindValue(t.pan);
+                tq.addBindValue(t.monitorMode);
+                tq.addBindValue(t.armed);
+                tq.addBindValue(i);
+                QByteArray blob;
+                if (!t.samples.empty()) {
+                    blob = QByteArray(reinterpret_cast<const char*>(t.samples.data()),
+                                      static_cast<int>(t.samples.size() * sizeof(float)));
+                }
+                tq.addBindValue(blob);
+                ok = tq.exec();
+            }
+            saveDb.close();
+        }
+    }
+    QSqlDatabase::removeDatabase(tmpConn);
+
+    if (!ok) {
+        emit errorOccurred(tr("Failed to save project: %1").arg(path));
+        return false;
+    }
+
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        pimpl->projectPath = path;
+    }
     emit projectSaved(path);
     return true;
 }
 
 QString AudacityIntegration::currentProjectPath() const
 {
+    QMutexLocker locker(&pimpl->mutex);
     return pimpl->projectPath;
+}
+
+int AudacityIntegration::projectSampleRate() const
+{
+    QMutexLocker locker(&pimpl->mutex);
+    return pimpl->sampleRate;
 }
 
 int AudacityIntegration::trackCount() const
 {
+    QMutexLocker locker(&pimpl->mutex);
     return pimpl->tracks.size();
 }
 
 bool AudacityIntegration::addTrack(int channels)
 {
-    Impl::Track track;
-    track.name = tr("Track %1").arg(pimpl->tracks.size() + 1);
-    track.channels = channels;
-    pimpl->tracks.append(track);
-
-    // Insert into database
-    QSqlQuery query(pimpl->db);
-    query.prepare("INSERT INTO tracks (project_id, name, channel_count, sequence_id) VALUES (1, ?, ?, ?)");
-    query.addBindValue(track.name);
-    query.addBindValue(channels);
-    query.addBindValue(pimpl->tracks.size() - 1);
-    query.exec();
-
-    emit trackAdded(pimpl->tracks.size() - 1);
+    int idx = 0;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        RecTrack track;
+        track.name = tr("Track %1").arg(pimpl->tracks.size() + 1);
+        track.channels = channels;
+        track.inputChannel = pimpl->tracks.size();
+        pimpl->tracks.append(track);
+        idx = pimpl->tracks.size() - 1;
+    }
+    emit trackAdded(idx);
     return true;
 }
 
 bool AudacityIntegration::removeTrack(int trackIndex)
 {
-    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
-        return false;
-
-    pimpl->tracks.removeAt(trackIndex);
-
-    // Update database
-    QSqlQuery query(pimpl->db);
-    query.prepare("DELETE FROM tracks WHERE sequence_id = ?");
-    query.addBindValue(trackIndex);
-    query.exec();
-
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
+            return false;
+        pimpl->pushUndo();
+        pimpl->tracks.removeAt(trackIndex);
+        pimpl->recomputeDuration();
+    }
     emit trackRemoved(trackIndex);
     return true;
 }
 
 void AudacityIntegration::setTrackName(int trackIndex, const QString& name)
 {
-    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
-        return;
-
-    pimpl->tracks[trackIndex].name = name;
-
-    QSqlQuery query(pimpl->db);
-    query.prepare("UPDATE tracks SET name = ? WHERE sequence_id = ?");
-    query.addBindValue(name);
-    query.addBindValue(trackIndex);
-    query.exec();
+    QMutexLocker locker(&pimpl->mutex);
+    if (trackIndex >= 0 && trackIndex < pimpl->tracks.size())
+        pimpl->tracks[trackIndex].name = name;
 }
 
 QString AudacityIntegration::trackName(int trackIndex) const
 {
-    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
-        return QString();
+    QMutexLocker locker(&pimpl->mutex);
+    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size()) return QString();
     return pimpl->tracks[trackIndex].name;
+}
+
+void AudacityIntegration::setTrackInputChannel(int trackIndex, int inputChannel)
+{
+    QMutexLocker locker(&pimpl->mutex);
+    if (trackIndex >= 0 && trackIndex < pimpl->tracks.size())
+        pimpl->tracks[trackIndex].inputChannel = std::max(0, inputChannel);
+}
+
+int AudacityIntegration::trackInputChannel(int trackIndex) const
+{
+    QMutexLocker locker(&pimpl->mutex);
+    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size()) return 0;
+    return pimpl->tracks[trackIndex].inputChannel;
 }
 
 bool AudacityIntegration::startRecording()
 {
-    if (pimpl->recording)
-        return false;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        if (pimpl->recording)
+            return false;
 
-    // Check if any track is armed
-    bool anyArmed = false;
-    for (const auto& track : pimpl->tracks) {
-        if (track.armed) {
-            anyArmed = true;
-            break;
+        bool anyArmed = false;
+        for (const auto& track : pimpl->tracks) {
+            if (track.armed) {
+                anyArmed = true;
+                break;
+            }
         }
+        if (!anyArmed) {
+            if (!pimpl->tracks.isEmpty()) {
+                pimpl->tracks[0].armed = true;
+            } else {
+                emit errorOccurred(tr("No tracks available for recording"));
+                return false;
+            }
+        }
+        pimpl->pushUndo();
+        pimpl->recording = true;
+        pimpl->playing = true;
     }
-
-    if (!anyArmed) {
-        emit errorOccurred(tr("No tracks armed for recording"));
-        return false;
-    }
-
-    pimpl->recording = true;
-    pimpl->playing = true;
-    pimpl->playheadPosition = 0.0;
-
-    // In real implementation: start PortAudio recording callback
-    // Write to block files per track
 
     emit recordingStarted();
-    qInfo() << "Recording started on" << pimpl->tracks.size() << "tracks";
+    emit playbackStarted();
+    qInfo() << "Recording started";
     return true;
 }
 
 void AudacityIntegration::stopRecording()
 {
-    if (!pimpl->recording)
-        return;
-
-    pimpl->recording = false;
-    pimpl->playing = false;
-
-    // In real implementation: stop PortAudio recording, finalize block files
-
-    emit recordingStopped();
-    qInfo() << "Recording stopped";
+    bool wasRecording = false;
+    QVector<int> armedIndices;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        if (!pimpl->recording)
+            return;
+        wasRecording = true;
+        pimpl->recording = false;
+        pimpl->playing = false;
+        for (int i = 0; i < pimpl->tracks.size(); ++i) {
+            if (pimpl->tracks[i].armed) armedIndices.append(i);
+        }
+        pimpl->recomputeDuration();
+    }
+    if (wasRecording) {
+        for (int idx : armedIndices) emit trackWaveformChanged(idx);
+        emit recordingStopped();
+        emit playbackStopped();
+    }
 }
 
 void AudacityIntegration::pauseRecording()
 {
-    if (!pimpl->recording)
-        return;
-
-    pimpl->recording = false;
-    emit recordingPaused();
+    bool changed = false;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        if (pimpl->recording) {
+            pimpl->recording = false;
+            pimpl->playing = false;
+            changed = true;
+        }
+    }
+    if (changed) emit recordingPaused();
 }
 
 bool AudacityIntegration::isRecording() const
 {
+    QMutexLocker locker(&pimpl->mutex);
     return pimpl->recording;
 }
 
 void AudacityIntegration::setTrackArmed(int trackIndex, bool armed)
 {
-    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
-        return;
-
-    pimpl->tracks[trackIndex].armed = armed;
-
-    QSqlQuery query(pimpl->db);
-    query.prepare("UPDATE tracks SET armed = ? WHERE sequence_id = ?");
-    query.addBindValue(armed);
-    query.addBindValue(trackIndex);
-    query.exec();
-
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
+            return;
+        pimpl->tracks[trackIndex].armed = armed;
+    }
     emit trackArmedChanged(trackIndex, armed);
 }
 
 bool AudacityIntegration::isTrackArmed(int trackIndex) const
 {
-    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
-        return false;
+    QMutexLocker locker(&pimpl->mutex);
+    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size()) return false;
     return pimpl->tracks[trackIndex].armed;
 }
 
 void AudacityIntegration::play()
 {
-    if (pimpl->playing)
-        return;
-
-    pimpl->playing = true;
-    // In real implementation: start playback from playheadPosition
-    emit playbackStarted();
+    bool started = false;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        if (!pimpl->playing) {
+            size_t maxFrames = static_cast<size_t>(pimpl->projectDuration * pimpl->sampleRate);
+            if (pimpl->playheadFrame >= maxFrames) {
+                pimpl->playheadFrame = 0;
+            }
+            pimpl->playing = true;
+            started = true;
+        }
+    }
+    if (started) emit playbackStarted();
 }
 
 void AudacityIntegration::pause()
 {
-    if (!pimpl->playing)
-        return;
-
-    pimpl->playing = false;
-    emit playbackStopped();
+    bool stopped = false;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        if (pimpl->playing) {
+            pimpl->playing = false;
+            stopped = true;
+        }
+    }
+    if (stopped) emit playbackStopped();
 }
 
 void AudacityIntegration::stop()
 {
-    if (!pimpl->playing && !pimpl->recording)
-        return;
-
-    pimpl->playing = false;
-    pimpl->recording = false;
-    pimpl->playheadPosition = 0.0;
-    emit playbackStopped();
+    bool wasActive = false;
+    bool wasRec = false;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        wasActive = pimpl->playing || pimpl->recording;
+        wasRec = pimpl->recording;
+        pimpl->playing = false;
+        pimpl->recording = false;
+        pimpl->playheadFrame = 0;
+        pimpl->recomputeDuration();
+    }
+    if (wasRec) emit recordingStopped();
+    if (wasActive) emit playbackStopped();
+    emit positionChanged(0.0);
 }
 
 void AudacityIntegration::setPosition(double position)
 {
     position = qBound(0.0, position, 1.0);
-    pimpl->playheadPosition = position * pimpl->projectDuration;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        size_t totalFrames = static_cast<size_t>(pimpl->projectDuration * pimpl->sampleRate);
+        pimpl->playheadFrame = static_cast<size_t>(position * totalFrames);
+    }
     emit positionChanged(position);
 }
 
 double AudacityIntegration::position() const
 {
-    if (pimpl->projectDuration <= 0.0)
+    QMutexLocker locker(&pimpl->mutex);
+    if (pimpl->projectDuration <= 0.0 || pimpl->sampleRate <= 0)
         return 0.0;
-    return pimpl->playheadPosition / pimpl->projectDuration;
+    return std::clamp((static_cast<double>(pimpl->playheadFrame) / pimpl->sampleRate) / pimpl->projectDuration, 0.0, 1.0);
 }
 
 double AudacityIntegration::duration() const
 {
+    QMutexLocker locker(&pimpl->mutex);
     return pimpl->projectDuration;
 }
 
 bool AudacityIntegration::isPlaying() const
 {
+    QMutexLocker locker(&pimpl->mutex);
     return pimpl->playing;
 }
 
 void AudacityIntegration::setTrackMute(int trackIndex, bool muted)
 {
-    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
-        return;
-
-    pimpl->tracks[trackIndex].muted = muted;
-
-    QSqlQuery query(pimpl->db);
-    query.prepare("UPDATE tracks SET muted = ? WHERE sequence_id = ?");
-    query.addBindValue(muted);
-    query.addBindValue(trackIndex);
-    query.exec();
-
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
+            return;
+        pimpl->tracks[trackIndex].muted = muted;
+    }
     emit trackMuteChanged(trackIndex, muted);
 }
 
 bool AudacityIntegration::isTrackMuted(int trackIndex) const
 {
-    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
-        return false;
+    QMutexLocker locker(&pimpl->mutex);
+    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size()) return false;
     return pimpl->tracks[trackIndex].muted;
 }
 
 void AudacityIntegration::setTrackSolo(int trackIndex, bool solo)
 {
-    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
-        return;
-
-    pimpl->tracks[trackIndex].solo = solo;
-
-    QSqlQuery query(pimpl->db);
-    query.prepare("UPDATE tracks SET solo = ? WHERE sequence_id = ?");
-    query.addBindValue(solo);
-    query.addBindValue(trackIndex);
-    query.exec();
-
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
+            return;
+        pimpl->tracks[trackIndex].solo = solo;
+    }
     emit trackSoloChanged(trackIndex, solo);
 }
 
 bool AudacityIntegration::isTrackSolo(int trackIndex) const
 {
-    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
-        return false;
+    QMutexLocker locker(&pimpl->mutex);
+    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size()) return false;
     return pimpl->tracks[trackIndex].solo;
 }
 
 void AudacityIntegration::setTrackMonitor(int trackIndex, int mode)
 {
-    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
-        return;
-
-    mode = qBound(0, mode, 2);
-    pimpl->tracks[trackIndex].monitorMode = mode;
-
-    QSqlQuery query(pimpl->db);
-    query.prepare("UPDATE tracks SET monitor_mode = ? WHERE sequence_id = ?");
-    query.addBindValue(mode);
-    query.addBindValue(trackIndex);
-    query.exec();
+    QMutexLocker locker(&pimpl->mutex);
+    if (trackIndex >= 0 && trackIndex < pimpl->tracks.size())
+        pimpl->tracks[trackIndex].monitorMode = qBound(0, mode, 2);
 }
 
 int AudacityIntegration::trackMonitor(int trackIndex) const
 {
-    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
-        return 1;
+    QMutexLocker locker(&pimpl->mutex);
+    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size()) return 1;
     return pimpl->tracks[trackIndex].monitorMode;
 }
 
 void AudacityIntegration::setTrackVolume(int trackIndex, float volume)
 {
-    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
-        return;
-
-    volume = qBound(0.0f, volume, 2.0f);
-    pimpl->tracks[trackIndex].volume = volume;
-
-    QSqlQuery query(pimpl->db);
-    query.prepare("UPDATE tracks SET gain = ? WHERE sequence_id = ?");
-    query.addBindValue(volume);
-    query.addBindValue(trackIndex);
-    query.exec();
+    QMutexLocker locker(&pimpl->mutex);
+    if (trackIndex >= 0 && trackIndex < pimpl->tracks.size())
+        pimpl->tracks[trackIndex].volume = qBound(0.0f, volume, 2.0f);
 }
 
 float AudacityIntegration::trackVolume(int trackIndex) const
 {
-    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
-        return 1.0f;
+    QMutexLocker locker(&pimpl->mutex);
+    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size()) return 1.0f;
     return pimpl->tracks[trackIndex].volume;
 }
 
 void AudacityIntegration::setTrackPan(int trackIndex, float pan)
 {
-    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
-        return;
-
-    pan = qBound(-1.0f, pan, 1.0f);
-    pimpl->tracks[trackIndex].pan = pan;
-
-    QSqlQuery query(pimpl->db);
-    query.prepare("UPDATE tracks SET pan = ? WHERE sequence_id = ?");
-    query.addBindValue(pan);
-    query.addBindValue(trackIndex);
-    query.exec();
+    QMutexLocker locker(&pimpl->mutex);
+    if (trackIndex >= 0 && trackIndex < pimpl->tracks.size())
+        pimpl->tracks[trackIndex].pan = qBound(-1.0f, pan, 1.0f);
 }
 
 float AudacityIntegration::trackPan(int trackIndex) const
 {
-    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
-        return 0.0f;
+    QMutexLocker locker(&pimpl->mutex);
+    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size()) return 0.0f;
     return pimpl->tracks[trackIndex].pan;
 }
 
-bool AudacityIntegration::importAudio(int trackIndex, const QString& filePath, double position)
+float AudacityIntegration::trackLevel(int trackIndex) const
 {
-    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
-        return false;
+    QMutexLocker locker(&pimpl->mutex);
+    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size()) return 0.0f;
+    return pimpl->tracks[trackIndex].lastLevel;
+}
 
-    QFile file(filePath);
-    if (!file.exists()) {
+void AudacityIntegration::setMasterVolume(float volume)
+{
+    QMutexLocker locker(&pimpl->mutex);
+    pimpl->masterVolume = qBound(0.0f, volume, 2.0f);
+}
+
+float AudacityIntegration::masterVolume() const
+{
+    QMutexLocker locker(&pimpl->mutex);
+    return pimpl->masterVolume;
+}
+
+bool AudacityIntegration::importAudio(int trackIndex, const QString& filePath, double positionSeconds)
+{
+    if (!QFileInfo::exists(filePath)) {
         emit errorOccurred(tr("Audio file not found: %1").arg(filePath));
         return false;
     }
 
-    // TODO: Use FFmpeg to decode, create BlockFiles, add clip to track
-    // For now, just log
-    qInfo() << "Importing" << filePath << "to track" << trackIndex << "at" << position;
+    int targetSr = 48000;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
+            return false;
+        targetSr = pimpl->sampleRate;
+    }
 
-    // Add clip to database
-    QSqlQuery query(pimpl->db);
-    query.prepare("INSERT INTO clips (track_id, sequence_id, file_path, track_offset) VALUES (?, ?, ?, ?)");
-    query.addBindValue(trackIndex + 1); // track_id is 1-based
-    query.addBindValue(0); // sequence_id
-    query.addBindValue(filePath);
-    query.addBindValue(position);
-    query.exec();
+    AudioDecoder::DecodedAudio decoded = AudioDecoder::decodeFile(filePath, targetSr, 2);
+    if (!decoded.valid) {
+        emit errorOccurred(decoded.error);
+        return false;
+    }
 
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
+            return false;
+        pimpl->pushUndo();
+        auto& t = pimpl->tracks[trackIndex];
+        size_t insertFrame = static_cast<size_t>(std::max(0.0, positionSeconds) * pimpl->sampleRate);
+        size_t decodedFrames = decoded.samples.size() / 2;
+        size_t neededSize = (insertFrame + decodedFrames) * 2;
+        if (t.samples.size() < neededSize) {
+            t.samples.resize(neededSize, 0.0f);
+        }
+        for (size_t i = 0; i < decoded.samples.size(); ++i) {
+            t.samples[insertFrame * 2 + i] = std::clamp(t.samples[insertFrame * 2 + i] + decoded.samples[i], -1.0f, 1.0f);
+        }
+        if (t.name.startsWith("Track ") && !decoded.title.isEmpty()) {
+            t.name = decoded.title;
+        }
+        pimpl->recomputeDuration();
+    }
+
+    emit trackWaveformChanged(trackIndex);
+    qInfo() << "Imported" << filePath << "to track" << trackIndex << "(" << decoded.durationSeconds << "s)";
     return true;
 }
 
 QVector<float> AudacityIntegration::getWaveformData(int trackIndex, int startSample, int numSamples)
 {
-    // TODO: Read from BlockFiles
-    Q_UNUSED(trackIndex);
-    Q_UNUSED(startSample);
-    Q_UNUSED(numSamples);
-    return QVector<float>();
+    QMutexLocker locker(&pimpl->mutex);
+    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size() || startSample < 0 || numSamples <= 0)
+        return {};
+    const auto& s = pimpl->tracks[trackIndex].samples;
+    size_t startIdx = static_cast<size_t>(startSample) * 2;
+    if (startIdx >= s.size()) return {};
+    size_t count = std::min(static_cast<size_t>(numSamples) * 2, s.size() - startIdx);
+    QVector<float> out(static_cast<int>(count));
+    std::copy(s.begin() + startIdx, s.begin() + startIdx + count, out.begin());
+    return out;
 }
 
 QVector<float> AudacityIntegration::getWaveformPeaks(int trackIndex, int numPeaks)
 {
-    // TODO: Generate peaks from BlockFiles or cached peak files
-    Q_UNUSED(trackIndex);
-    Q_UNUSED(numPeaks);
-    return QVector<float>();
+    QMutexLocker locker(&pimpl->mutex);
+    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size() || numPeaks <= 0)
+        return {};
+    return AudioDecoder::computeWaveformPeaks(pimpl->tracks[trackIndex].samples, 2, numPeaks);
+}
+
+void AudacityIntegration::setSelection(double start, double end)
+{
+    QMutexLocker locker(&pimpl->mutex);
+    pimpl->selectionStartNorm = qBound(0.0, std::min(start, end), 1.0);
+    pimpl->selectionEndNorm = qBound(0.0, std::max(start, end), 1.0);
+}
+
+void AudacityIntegration::setSelection(int trackIndex, double start, double end)
+{
+    QMutexLocker locker(&pimpl->mutex);
+    if (trackIndex >= 0 && trackIndex < pimpl->tracks.size()) {
+        pimpl->selectedTrack = trackIndex;
+    }
+    pimpl->selectionStartNorm = qBound(0.0, std::min(start, end), 1.0);
+    pimpl->selectionEndNorm = qBound(0.0, std::max(start, end), 1.0);
 }
 
 void AudacityIntegration::cut()
 {
-    // TODO: Implement clipboard operations
+    copy();
+    deleteSelection();
 }
 
 void AudacityIntegration::copy()
 {
+    QMutexLocker locker(&pimpl->mutex);
+    if (pimpl->selectedTrack < 0 || pimpl->selectedTrack >= pimpl->tracks.size())
+        return;
+    const auto& s = pimpl->tracks[pimpl->selectedTrack].samples;
+    size_t totalFrames = s.size() / 2;
+    if (totalFrames == 0) return;
+
+    size_t fStart = static_cast<size_t>(pimpl->selectionStartNorm * totalFrames);
+    size_t fEnd = static_cast<size_t>(pimpl->selectionEndNorm * totalFrames);
+    if (fEnd <= fStart) {
+        fStart = 0;
+        fEnd = totalFrames;
+    }
+    pimpl->clipboardSamples.assign(s.begin() + fStart * 2, s.begin() + fEnd * 2);
 }
 
 void AudacityIntegration::paste()
 {
+    int trackIdx = -1;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        if (pimpl->clipboardSamples.empty() || pimpl->selectedTrack < 0 || pimpl->selectedTrack >= pimpl->tracks.size())
+            return;
+        pimpl->pushUndo();
+        trackIdx = pimpl->selectedTrack;
+        auto& s = pimpl->tracks[trackIdx].samples;
+        size_t insertPos = std::min(pimpl->playheadFrame * 2, s.size());
+        s.insert(s.begin() + insertPos, pimpl->clipboardSamples.begin(), pimpl->clipboardSamples.end());
+        pimpl->recomputeDuration();
+    }
+    if (trackIdx >= 0) emit trackWaveformChanged(trackIdx);
 }
 
 void AudacityIntegration::deleteSelection()
 {
+    int trackIdx = -1;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        if (pimpl->selectedTrack < 0 || pimpl->selectedTrack >= pimpl->tracks.size())
+            return;
+        trackIdx = pimpl->selectedTrack;
+        auto& s = pimpl->tracks[trackIdx].samples;
+        size_t totalFrames = s.size() / 2;
+        if (totalFrames == 0) return;
+        size_t fStart = static_cast<size_t>(pimpl->selectionStartNorm * totalFrames);
+        size_t fEnd = static_cast<size_t>(pimpl->selectionEndNorm * totalFrames);
+        if (fEnd <= fStart) return;
+        pimpl->pushUndo();
+        s.erase(s.begin() + fStart * 2, s.begin() + fEnd * 2);
+        pimpl->recomputeDuration();
+    }
+    if (trackIdx >= 0) emit trackWaveformChanged(trackIdx);
 }
 
 void AudacityIntegration::splitClip(int trackIndex, double position)
 {
-    Q_UNUSED(trackIndex);
-    Q_UNUSED(position);
+    // Insert a tiny zero-crossing silence marker / split region at position
+    QMutexLocker locker(&pimpl->mutex);
+    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
+        return;
+    auto& s = pimpl->tracks[trackIndex].samples;
+    size_t totalFrames = s.size() / 2;
+    size_t f = static_cast<size_t>(qBound(0.0, position, 1.0) * totalFrames);
+    if (f > 2 && f + 2 < totalFrames) {
+        pimpl->pushUndo();
+        // Smooth 2-frame fade out/in at split point
+        s[(f - 1) * 2] *= 0.5f;
+        s[(f - 1) * 2 + 1] *= 0.5f;
+        s[f * 2] = 0.0f;
+        s[f * 2 + 1] = 0.0f;
+        s[(f + 1) * 2] *= 0.5f;
+        s[(f + 1) * 2 + 1] *= 0.5f;
+    }
 }
 
 void AudacityIntegration::joinClips(int trackIndex)
@@ -574,64 +1053,165 @@ void AudacityIntegration::joinClips(int trackIndex)
     Q_UNUSED(trackIndex);
 }
 
-void AudacityIntegration::setSelection(double start, double end)
+bool AudacityIntegration::undo()
 {
-    Q_UNUSED(start);
-    Q_UNUSED(end);
+    int count = 0;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        if (pimpl->undoStack.isEmpty())
+            return false;
+        UndoSnapshot cur;
+        cur.tracks = pimpl->tracks;
+        cur.duration = pimpl->projectDuration;
+        pimpl->redoStack.append(std::move(cur));
+
+        UndoSnapshot prev = std::move(pimpl->undoStack.last());
+        pimpl->undoStack.removeLast();
+        pimpl->tracks = std::move(prev.tracks);
+        pimpl->projectDuration = prev.duration;
+        count = pimpl->tracks.size();
+    }
+    for (int i = 0; i < count; ++i) emit trackWaveformChanged(i);
+    return true;
 }
 
-void AudacityIntegration::setSelection(int trackIndex, double start, double end)
+bool AudacityIntegration::redo()
 {
-    Q_UNUSED(trackIndex);
-    Q_UNUSED(start);
-    Q_UNUSED(end);
+    int count = 0;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        if (pimpl->redoStack.isEmpty())
+            return false;
+        UndoSnapshot cur;
+        cur.tracks = pimpl->tracks;
+        cur.duration = pimpl->projectDuration;
+        pimpl->undoStack.append(std::move(cur));
+
+        UndoSnapshot next = std::move(pimpl->redoStack.last());
+        pimpl->redoStack.removeLast();
+        pimpl->tracks = std::move(next.tracks);
+        pimpl->projectDuration = next.duration;
+        count = pimpl->tracks.size();
+    }
+    for (int i = 0; i < count; ++i) emit trackWaveformChanged(i);
+    return true;
+}
+
+bool AudacityIntegration::canUndo() const
+{
+    QMutexLocker locker(&pimpl->mutex);
+    return !pimpl->undoStack.isEmpty();
+}
+
+bool AudacityIntegration::canRedo() const
+{
+    QMutexLocker locker(&pimpl->mutex);
+    return !pimpl->redoStack.isEmpty();
 }
 
 QStringList AudacityIntegration::availableEffects() const
 {
     return QStringList()
-        << "Equalization" << "Compressor" << "Limiter" << "Gate"
-        << "Reverb" << "Delay" << "Chorus" << "Flanger" << "Phaser"
-        << "High Pass Filter" << "Low Pass Filter" << "Band Pass Filter" << "Notch Filter"
-        << "Distortion" << "Bitcrusher" << "Pitch Shift" << "Time Stretch"
-        << "Noise Reduction" << "Click Removal" << "Vocal Reduction"
-        << "Normalize" << "Amplify" << "Fade In" << "Fade Out";
+        << "Normalize" << "Amplify" << "Fade In" << "Fade Out"
+        << "Low Pass Filter" << "High Pass Filter"
+        << "Delay" << "Reverb" << "Compressor"
+        << "Distortion" << "Bitcrusher" << "Noise Reduction";
 }
 
 bool AudacityIntegration::applyEffect(int trackIndex, const QString& effectName, const QMap<QString, QVariant>& parameters)
 {
-    Q_UNUSED(trackIndex);
-    Q_UNUSED(effectName);
-    Q_UNUSED(parameters);
-    // TODO: Apply LADSPA/LV2/VST3 effect via plugin host
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
+            return false;
+        auto& s = pimpl->tracks[trackIndex].samples;
+        if (s.empty())
+            return false;
+        pimpl->pushUndo();
+        applySimpleEffectToRange(s, 0, s.size() / 2, pimpl->sampleRate, effectName, parameters);
+    }
+    emit trackWaveformChanged(trackIndex);
     return true;
 }
 
 bool AudacityIntegration::applyEffectToSelection(const QString& effectName, const QMap<QString, QVariant>& parameters)
 {
-    Q_UNUSED(effectName);
-    Q_UNUSED(parameters);
+    int trackIdx = -1;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        if (pimpl->selectedTrack < 0 || pimpl->selectedTrack >= pimpl->tracks.size())
+            return false;
+        trackIdx = pimpl->selectedTrack;
+        auto& s = pimpl->tracks[trackIdx].samples;
+        size_t totalFrames = s.size() / 2;
+        if (totalFrames == 0) return false;
+        size_t fStart = static_cast<size_t>(pimpl->selectionStartNorm * totalFrames);
+        size_t fEnd = static_cast<size_t>(pimpl->selectionEndNorm * totalFrames);
+        if (fEnd <= fStart) {
+            fStart = 0;
+            fEnd = totalFrames;
+        }
+        pimpl->pushUndo();
+        applySimpleEffectToRange(s, fStart, fEnd, pimpl->sampleRate, effectName, parameters);
+    }
+    if (trackIdx >= 0) emit trackWaveformChanged(trackIdx);
     return true;
 }
 
 bool AudacityIntegration::exportAudio(const QString& filePath, const QString& format, int sampleRate, int bitDepth)
 {
-    Q_UNUSED(filePath);
-    Q_UNUSED(format);
-    Q_UNUSED(sampleRate);
-    Q_UNUSED(bitDepth);
-    // TODO: Mix all tracks, encode with FFmpeg
+    std::vector<float> mixdown;
+    int sr = 48000;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        sr = sampleRate > 0 ? sampleRate : pimpl->sampleRate;
+        size_t maxFrames = 0;
+        bool anySolo = false;
+        for (const auto& t : pimpl->tracks) {
+            if (t.solo) anySolo = true;
+            maxFrames = std::max(maxFrames, t.samples.size() / 2);
+        }
+        if (maxFrames == 0) {
+            emit errorOccurred(tr("Nothing to export (all tracks are empty)"));
+            return false;
+        }
+        mixdown.assign(maxFrames * 2, 0.0f);
+        for (const auto& t : pimpl->tracks) {
+            if (t.muted) continue;
+            if (anySolo && !t.solo) continue;
+            double panAngle = (static_cast<double>(t.pan) + 1.0) * 0.5 * (M_PI * 0.5);
+            float gainL = t.volume * static_cast<float>(std::cos(panAngle)) * std::sqrt(2.0f);
+            float gainR = t.volume * static_cast<float>(std::sin(panAngle)) * std::sqrt(2.0f);
+            size_t tFrames = t.samples.size() / 2;
+            for (size_t f = 0; f < tFrames; ++f) {
+                mixdown[f * 2] += t.samples[f * 2] * gainL;
+                mixdown[f * 2 + 1] += t.samples[f * 2 + 1] * gainR;
+            }
+        }
+        float mv = pimpl->masterVolume;
+        for (float& s : mixdown) {
+            s = std::tanh(s * mv);
+        }
+    }
+
+    QString err;
+    int bd = bitDepth > 0 ? bitDepth : 16;
+    if (!AudioEncoder::encodeBuffer(filePath, format, mixdown, sr, 2, bd, &err)) {
+        emit errorOccurred(err);
+        return false;
+    }
+
+    qInfo() << "Exported mixdown to" << filePath << "format" << format;
     return true;
 }
 
 QStringList AudacityIntegration::supportedExportFormats() const
 {
-    return QStringList() << "WAV" << "FLAC" << "MP3" << "OGG" << "AIFF" << "MP4/M4A";
+    return QStringList() << "WAV" << "FLAC" << "MP3" << "OGG" << "AIFF" << "M4A";
 }
 
 void AudacityIntegration::setupMixcastRecording()
 {
-    // Create 14 tracks for Mixcast 4 channels
     QStringList trackNames = {
         "Mic 1", "Mic 2", "Mic 3", "Mic 4",
         "USB In 1", "USB In 2", "Bluetooth", "Soundpad 1",
@@ -639,28 +1219,136 @@ void AudacityIntegration::setupMixcastRecording()
         "Line In", "Mix-Minus L", "Mix-Minus R"
     };
 
-    pimpl->tracks.clear();
-    for (int i = 0; i < trackNames.size(); ++i) {
-        Impl::Track track;
-        track.name = trackNames[i];
-        track.channels = 1;
-        track.armed = true; // Auto-arm all
-        pimpl->tracks.append(track);
-    }
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        // Only reset if tracks are currently empty
+        bool anyAudio = false;
+        for (const auto& t : pimpl->tracks) {
+            if (!t.samples.empty()) {
+                anyAudio = true;
+                break;
+            }
+        }
+        if (anyAudio && pimpl->tracks.size() == 14)
+            return;
 
-    // Update database
-    QSqlQuery query(pimpl->db);
-    query.exec("DELETE FROM tracks");
-    query.exec("DELETE FROM clips");
-
-    for (int i = 0; i < pimpl->tracks.size(); ++i) {
-        const auto& track = pimpl->tracks[i];
-        query.prepare("INSERT INTO tracks (project_id, name, channel_count, muted, solo, gain, pan, monitor_mode, armed, sequence_id) VALUES (1, ?, 1, 0, 0, 1.0, 0.0, 1, 1, ?)");
-        query.addBindValue(track.name);
-        query.addBindValue(i);
-        query.exec();
+        pimpl->tracks.clear();
+        for (int i = 0; i < trackNames.size(); ++i) {
+            RecTrack track;
+            track.name = trackNames[i];
+            track.channels = 1;
+            track.inputChannel = i;
+            track.armed = (i < 4); // Arm Mic 1-4 by default
+            pimpl->tracks.append(track);
+        }
+        pimpl->recomputeDuration();
     }
 
     emit projectCreated("");
     qInfo() << "Mixcast 4 recording setup complete: 14 tracks created";
+}
+
+void AudacityIntegration::processAudio(const float* input, int inChannels, float* output, int outChannels, int frames, double sampleRate)
+{
+    Q_UNUSED(sampleRate);
+    if (frames <= 0)
+        return;
+
+    QMutexLocker locker(&pimpl->mutex);
+    if (!pimpl->playing && !pimpl->recording)
+        return;
+
+    // 1. Capture incoming audio into armed tracks if recording
+    if (pimpl->recording) {
+        size_t writeStart = pimpl->playheadFrame;
+        size_t neededSamples = (writeStart + static_cast<size_t>(frames)) * 2;
+        for (int ti = 0; ti < pimpl->tracks.size(); ++ti) {
+            auto& t = pimpl->tracks[ti];
+            if (!t.armed) continue;
+            if (t.samples.size() < neededSamples) {
+                t.samples.resize(neededSamples, 0.0f);
+            }
+            float peakSq = 0.0f;
+            if (input && inChannels > 0) {
+                int chL = t.inputChannel < inChannels ? t.inputChannel : 0;
+                int chR = (t.channels == 2 && chL + 1 < inChannels) ? chL + 1 : chL;
+                for (int f = 0; f < frames; ++f) {
+                    float sL = input[f * inChannels + chL];
+                    float sR = input[f * inChannels + chR];
+                    t.samples[(writeStart + f) * 2] = sL;
+                    t.samples[(writeStart + f) * 2 + 1] = sR;
+                    peakSq += sL * sL + sR * sR;
+                }
+            }
+            t.lastLevel = std::sqrt(peakSq / (2.0f * frames));
+        }
+    }
+
+    // 2. Playback non-muted tracks (and live monitoring for armed tracks)
+    if (output && outChannels > 0) {
+        bool anySolo = false;
+        size_t maxFrames = 0;
+        for (const auto& t : pimpl->tracks) {
+            if (t.solo) anySolo = true;
+            maxFrames = std::max(maxFrames, t.samples.size() / 2);
+        }
+
+        double sumL = 0.0, sumR = 0.0;
+        float mv = pimpl->masterVolume;
+
+        for (int f = 0; f < frames; ++f) {
+            float mixL = 0.0f, mixR = 0.0f;
+            size_t curFrame = pimpl->playheadFrame + static_cast<size_t>(f);
+
+            for (int ti = 0; ti < pimpl->tracks.size(); ++ti) {
+                auto& t = pimpl->tracks[ti];
+                if (t.muted) continue;
+                if (anySolo && !t.solo) continue;
+
+                double panAngle = (static_cast<double>(t.pan) + 1.0) * 0.5 * (M_PI * 0.5);
+                float gainL = t.volume * static_cast<float>(std::cos(panAngle)) * std::sqrt(2.0f);
+                float gainR = t.volume * static_cast<float>(std::sin(panAngle)) * std::sqrt(2.0f);
+
+                // Don't double-play samples just written in this block while recording
+                if (!(pimpl->recording && t.armed) && curFrame * 2 + 1 < t.samples.size()) {
+                    float sL = t.samples[curFrame * 2];
+                    float sR = t.samples[curFrame * 2 + 1];
+                    mixL += sL * gainL;
+                    mixR += sR * gainR;
+                    if (f == frames - 1) {
+                        t.lastLevel = 0.5f * (std::abs(sL) + std::abs(sR)) * t.volume;
+                    }
+                } else if (input && inChannels > 0 && (t.monitorMode == 2 || (t.monitorMode == 1 && t.armed))) {
+                    int chL = t.inputChannel < inChannels ? t.inputChannel : 0;
+                    int chR = (t.channels == 2 && chL + 1 < inChannels) ? chL + 1 : chL;
+                    mixL += input[f * inChannels + chL] * gainL;
+                    mixR += input[f * inChannels + chR] * gainR;
+                }
+            }
+
+            mixL = std::tanh(mixL * mv);
+            mixR = std::tanh(mixR * mv);
+            sumL += static_cast<double>(mixL) * mixL;
+            sumR += static_cast<double>(mixR) * mixR;
+
+            output[f * outChannels] += mixL;
+            if (outChannels > 1) output[f * outChannels + 1] += mixR;
+        }
+
+        pimpl->masterL.store(static_cast<float>(std::sqrt(sumL / frames)), std::memory_order_relaxed);
+        pimpl->masterR.store(static_cast<float>(std::sqrt(sumR / frames)), std::memory_order_relaxed);
+
+        if (!pimpl->recording && maxFrames > 0 && pimpl->playheadFrame + static_cast<size_t>(frames) >= maxFrames) {
+            pimpl->playheadFrame = maxFrames;
+            pimpl->playing = false;
+        } else {
+            pimpl->playheadFrame += static_cast<size_t>(frames);
+        }
+    } else {
+        pimpl->playheadFrame += static_cast<size_t>(frames);
+    }
+
+    if (pimpl->recording) {
+        pimpl->recomputeDuration();
+    }
 }

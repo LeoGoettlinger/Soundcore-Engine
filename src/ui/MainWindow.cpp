@@ -1,30 +1,32 @@
 #include "MainWindow.h"
-#include "DjModeWidget.h"
-#include "RecordModeWidget.h"
-#include "MixxxIntegration.h"
 #include "AudacityIntegration.h"
+#include "DjModeWidget.h"
+#include "MixcastPanel.h"
+#include "MixxxIntegration.h"
+#include "RecordModeWidget.h"
+#include "SettingsDialog.h"
 #include "core/audio/AudioEngine.h"
 #include "core/settings/SettingsManager.h"
 #include "hardware/mixcast4/Mixcast4Manager.h"
 #include "streaming/spotify/SpotifyManager.h"
 #include "streaming/tidal/TidalManager.h"
-#include <QStackedWidget>
-#include <QComboBox>
-#include <QToolBar>
-#include <QMenuBar>
-#include <QStatusBar>
-#include <QLabel>
-#include <QVBoxLayout>
-#include <QSettings>
-#include <QMessageBox>
-#include <QCloseEvent>
-#include <QTimer>
-#include <QDebug>
-#include <QDesktopServices>
-#include <QUrl>
-#include <QStyle>
 #include <QApplication>
+#include <QCloseEvent>
+#include <QComboBox>
+#include <QDesktopServices>
 #include <QFile>
+#include <QLabel>
+#include <QMenuBar>
+#include <QMessageBox>
+#include <QSettings>
+#include <QStackedWidget>
+#include <QStatusBar>
+#include <QStyle>
+#include <QTimer>
+#include <QToolBar>
+#include <QUrl>
+#include <QVBoxLayout>
+#include <QDebug>
 
 MainWindow::MainWindow(QWidget* parent)
     : QMainWindow(parent)
@@ -32,17 +34,14 @@ MainWindow::MainWindow(QWidget* parent)
     setupUi();
     loadSettings();
 
-    // Initialize core components
     m_audioEngine = &AudioEngine::instance();
     m_mixxxIntegration = new MixxxIntegration(this);
     m_audacityIntegration = new AudacityIntegration(this);
     m_mixcastManager = &Mixcast4Manager::instance();
 
-    // Initialize integrations
     m_mixxxIntegration->initialize();
     m_audacityIntegration->initialize();
 
-    // Create mode widgets
     m_djWidget = new DjModeWidget(m_mixxxIntegration);
     m_djWidget->setAudioEngine(m_audioEngine);
 
@@ -52,7 +51,16 @@ MainWindow::MainWindow(QWidget* parent)
     m_stackedWidget->addWidget(m_djWidget);       // Index 0 = DJ
     m_stackedWidget->addWidget(m_recordWidget);   // Index 1 = Recording
 
-    // Connect signals
+    connect(m_djWidget, &DjModeWidget::openStreamingSettingsRequested, this, [this]() {
+        openSettingsDialog(2);
+    });
+    connect(m_djWidget, &DjModeWidget::statusMessage, this, [this](const QString& msg) {
+        if (m_statusLabel) m_statusLabel->setText(msg);
+    });
+    connect(m_recordWidget, &RecordModeWidget::statusMessage, this, [this](const QString& msg) {
+        if (m_statusLabel) m_statusLabel->setText(msg);
+    });
+
     connect(m_modeComboBox, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &MainWindow::onModeChanged);
 
@@ -77,24 +85,19 @@ MainWindow::MainWindow(QWidget* parent)
     connect(&SettingsManager::instance(), &SettingsManager::audioSettingsChanged,
             this, &MainWindow::onAudioSettingsChanged);
 
-    // Apply initial audio settings
     onAudioSettingsChanged();
-
-    // Start audio engine
     m_audioEngine->initialize();
 
-    // Update status bar periodically
     QTimer* statusTimer = new QTimer(this);
     connect(statusTimer, &QTimer::timeout, this, [this]() {
         if (m_audioEngine) {
             double latency = m_audioEngine->getRoundTripLatency() * 1000;
             m_latencyLabel->setText(QString("Latency: %1 ms").arg(latency, 0, 'f', 1));
-            m_sampleRateLabel->setText(QString("Sample Rate: %1 Hz").arg(m_audioEngine->sampleRate()));
+            m_sampleRateLabel->setText(QString("Sample Rate: %1 Hz").arg(static_cast<int>(m_audioEngine->sampleRate())));
         }
     });
     statusTimer->start(1000);
 
-    // Set initial mode
     SettingsManager& settings = SettingsManager::instance();
     if (settings.startInDjMode()) {
         m_modeComboBox->setCurrentIndex(0);
@@ -122,10 +125,9 @@ MainWindow::~MainWindow()
 void MainWindow::setupUi()
 {
     setWindowTitle(tr("Soundcore Engine"));
-    setMinimumSize(1280, 800);
-    resize(1600, 1000);
+    setMinimumSize(1120, 720);
+    resize(1480, 920);
 
-    // Central stacked widget
     m_stackedWidget = new QStackedWidget(this);
     setCentralWidget(m_stackedWidget);
 
@@ -136,68 +138,81 @@ void MainWindow::setupUi()
 
 void MainWindow::setupMenuBar()
 {
-    // File menu
     auto* fileMenu = menuBar()->addMenu(tr("&File"));
-    fileMenu->addAction(tr("&New Project"), this, [](){});
-    fileMenu->addAction(tr("&Open Project..."), this, [](){});
+    fileMenu->addAction(tr("&New Recording Project"), this, [this]() {
+        m_modeComboBox->setCurrentIndex(1);
+        if (m_recordWidget) m_recordWidget->newProject();
+    });
+    fileMenu->addAction(tr("&Open Project..."), this, [this]() {
+        m_modeComboBox->setCurrentIndex(1);
+        if (m_recordWidget) m_recordWidget->openProjectDialog();
+    });
     fileMenu->addSeparator();
-    fileMenu->addAction(tr("&Save"), this, [](){});
-    fileMenu->addAction(tr("Save &As..."), this, [](){});
+    fileMenu->addAction(tr("&Save Project"), this, [this]() {
+        if (m_recordWidget) m_recordWidget->saveProjectDialog(false);
+    });
+    fileMenu->addAction(tr("Save Project &As..."), this, [this]() {
+        if (m_recordWidget) m_recordWidget->saveProjectDialog(true);
+    });
     fileMenu->addSeparator();
-    fileMenu->addAction(tr("Import Audio..."), this, [](){});
-    fileMenu->addAction(tr("Export Audio..."), this, [](){});
+    fileMenu->addAction(tr("Load Track to &Deck..."), this, [this]() {
+        m_modeComboBox->setCurrentIndex(0);
+        if (m_djWidget) m_djWidget->loadTrackDialog(1);
+    });
+    fileMenu->addAction(tr("&Import Audio to Track..."), this, [this]() {
+        m_modeComboBox->setCurrentIndex(1);
+        if (m_recordWidget) m_recordWidget->importAudioDialog();
+    });
+    fileMenu->addAction(tr("&Export Audio Mixdown..."), this, [this]() {
+        if (m_recordWidget) m_recordWidget->exportAudioDialog();
+    });
     fileMenu->addSeparator();
     fileMenu->addAction(tr("E&xit"), this, &QMainWindow::close);
 
-    // Mode menu
     auto* modeMenu = menuBar()->addMenu(tr("&Mode"));
     modeMenu->addAction(tr("&DJ Mode"), this, [this]() { m_modeComboBox->setCurrentIndex(0); });
     modeMenu->addAction(tr("&Recording Mode"), this, [this]() { m_modeComboBox->setCurrentIndex(1); });
 
-    // Audio menu
     auto* audioMenu = menuBar()->addMenu(tr("&Audio"));
-    m_audioSettingsAction = audioMenu->addAction(tr("Audio &Settings..."), this, [](){
-        // TODO: Show audio settings dialog
+    m_audioSettingsAction = audioMenu->addAction(tr("Audio &Settings..."), this, [this]() {
+        openSettingsDialog(0);
     });
-    m_mixcastSettingsAction = audioMenu->addAction(tr("&Mixcast 4 Settings..."), this, [](){
-        // TODO: Show Mixcast settings dialog
-    });
+    m_mixcastSettingsAction = audioMenu->addAction(tr("&Mixcast 4 Surface..."), this, &MainWindow::openMixcastPanel);
     audioMenu->addSeparator();
-    audioMenu->addAction(tr("&MIDI Settings..."), this, [](){});
+    audioMenu->addAction(tr("Play 440 Hz &Test Tone"), this, [this]() {
+        if (m_audioEngine) m_audioEngine->playTestTone(600, 440.0);
+    });
 
-    // Streaming menu
     auto* streamingMenu = menuBar()->addMenu(tr("&Streaming"));
-    streamingMenu->addAction(tr("&Spotify Login"), this, [](){
+    streamingMenu->addAction(tr("&Spotify Login"), this, []() {
         SpotifyManager::instance().auth()->authenticate();
     });
-    streamingMenu->addAction(tr("&Tidal Login"), this, [](){
+    streamingMenu->addAction(tr("&Tidal Login"), this, []() {
         TidalManager::instance().authenticate();
     });
     streamingMenu->addSeparator();
-    streamingMenu->addAction(tr("Streaming &Settings..."), this, [](){});
+    streamingMenu->addAction(tr("Streaming &Settings..."), this, [this]() {
+        openSettingsDialog(2);
+    });
 
-    // View menu
     auto* viewMenu = menuBar()->addMenu(tr("&View"));
     viewMenu->addAction(tr("&Full Screen"), this, [this]() {
         setWindowState(windowState() ^ Qt::WindowFullScreen);
     });
 
-    // Help menu
     auto* helpMenu = menuBar()->addMenu(tr("&Help"));
-    helpMenu->addAction(tr("&Documentation"), this, [](){
-        QDesktopServices::openUrl(QUrl("https://github.com/soundcore-engine/docs"));
+    helpMenu->addAction(tr("&Repository & Docs"), this, []() {
+        QDesktopServices::openUrl(QUrl("https://github.com/LeoGoettlinger/Soundcore-Engine"));
     });
-    helpMenu->addAction(tr("&Report Issue"), this, [](){
-        QDesktopServices::openUrl(QUrl("https://github.com/soundcore-engine/issues"));
+    helpMenu->addAction(tr("&Report Issue"), this, []() {
+        QDesktopServices::openUrl(QUrl("https://github.com/LeoGoettlinger/Soundcore-Engine/issues"));
     });
     helpMenu->addSeparator();
-    helpMenu->addAction(tr("&About"), this, [](){
-        QMessageBox::about(nullptr, tr("About Soundcore Engine"),
+    helpMenu->addAction(tr("&About"), this, [this]() {
+        QMessageBox::about(this, tr("About Soundcore Engine"),
             tr("Soundcore Engine v1.0\n"
-               "DJ + Recording Hybrid Application\n"
-               "Built on Mixxx, Audacity, and Qt6\n"
-               "\n"
-               "© 2024 Soundcore Engine Contributors"));
+               "DJ + Multi-Track Recording Hybrid Application\n"
+               "PortAudio + FFmpeg + Qt6 + TASCAM Mixcast 4"));
     });
 }
 
@@ -205,29 +220,40 @@ void MainWindow::setupToolBar()
 {
     auto* toolBar = addToolBar(tr("Main Toolbar"));
     toolBar->setMovable(false);
-    toolBar->setIconSize(QSize(24, 24));
+    toolBar->setIconSize(QSize(22, 22));
 
-    // Mode switcher (top-left as requested)
     m_modeComboBox = new QComboBox();
-    m_modeComboBox->addItem(tr("🎧 DJ Mode"));
-    m_modeComboBox->addItem(tr("🎙 Recording Mode"));
-    m_modeComboBox->setMinimumWidth(180);
-    m_modeComboBox->setMaximumWidth(220);
+    m_modeComboBox->addItem(tr("DJ Mode"));
+    m_modeComboBox->addItem(tr("Recording Mode"));
+    m_modeComboBox->setMinimumWidth(160);
+    m_modeComboBox->setMaximumWidth(210);
     m_modeComboBox->setToolTip(tr("Switch between DJ and Recording modes"));
 
     toolBar->addWidget(m_modeComboBox);
     toolBar->addSeparator();
 
-    // Transport controls (visible in both modes)
-    toolBar->addAction(style()->standardIcon(QStyle::SP_MediaPlay), tr("Play"), this, [](){});
-    toolBar->addAction(style()->standardIcon(QStyle::SP_MediaPause), tr("Pause"), this, [](){});
-    toolBar->addAction(style()->standardIcon(QStyle::SP_MediaStop), tr("Stop"), this, [](){});
+    toolBar->addAction(style()->standardIcon(QStyle::SP_MediaPlay), tr("Play"), this, [this]() {
+        if (m_currentMode == AppMode::DJ && m_djWidget) m_djWidget->playOrPauseActive();
+        else if (m_recordWidget) m_recordWidget->togglePlay();
+    });
+    toolBar->addAction(style()->standardIcon(QStyle::SP_MediaPause), tr("Pause"), this, [this]() {
+        if (m_currentMode == AppMode::DJ && m_djWidget) m_djWidget->pauseAll();
+        else if (m_recordWidget) m_recordWidget->pausePlayback();
+    });
+    toolBar->addAction(style()->standardIcon(QStyle::SP_MediaStop), tr("Stop"), this, [this]() {
+        if (m_currentMode == AppMode::DJ && m_djWidget) m_djWidget->stopAll();
+        else if (m_recordWidget) m_recordWidget->stopTransport();
+    });
     toolBar->addSeparator();
 
-    toolBar->addAction(style()->standardIcon(QStyle::SP_DialogSaveButton), tr("Record"), this, [](){});
+    toolBar->addAction(style()->standardIcon(QStyle::SP_DialogSaveButton), tr("Record"), this, [this]() {
+        if (m_currentMode == AppMode::DJ && m_djWidget) m_djWidget->toggleRecordMix();
+        else if (m_recordWidget) m_recordWidget->toggleRecord();
+    });
     toolBar->addSeparator();
 
-    toolBar->addAction(tr("Settings"), this, [](){});
+    toolBar->addAction(tr("Mixcast 4"), this, &MainWindow::openMixcastPanel);
+    toolBar->addAction(tr("Settings"), this, [this]() { openSettingsDialog(0); });
 }
 
 void MainWindow::setupStatusBar()
@@ -244,11 +270,23 @@ void MainWindow::setupStatusBar()
     m_sampleRateLabel->setMinimumWidth(150);
     statusBar()->addPermanentWidget(m_sampleRateLabel);
 
-    // Mixcast status
     QLabel* mixcastLabel = new QLabel("Mixcast: Disconnected");
-    mixcastLabel->setMinimumWidth(180);
+    mixcastLabel->setMinimumWidth(160);
     mixcastLabel->setObjectName("mixcastStatus");
     statusBar()->addPermanentWidget(mixcastLabel);
+}
+
+void MainWindow::openSettingsDialog(int tabIndex)
+{
+    SettingsDialog dlg(m_mixxxIntegration, this);
+    dlg.setCurrentTab(tabIndex);
+    dlg.exec();
+}
+
+void MainWindow::openMixcastPanel()
+{
+    MixcastPanel dlg(this);
+    dlg.exec();
 }
 
 void MainWindow::loadSettings()
@@ -256,12 +294,10 @@ void MainWindow::loadSettings()
     SettingsManager& settings = SettingsManager::instance();
     settings.load();
 
-    // Window geometry
     QSettings appSettings;
     restoreGeometry(appSettings.value("window/geometry").toByteArray());
     restoreState(appSettings.value("window/state").toByteArray());
 
-    // Theme
     QString theme = settings.theme();
     if (theme == "dark") {
         QFile qssFile(":/themes/dark.qss");
@@ -283,15 +319,15 @@ void MainWindow::saveSettings()
 
 void MainWindow::closeEvent(QCloseEvent* event)
 {
-    if (m_audioEngine->isRecording() || m_audioEngine->getMode() == AudioEngine::Mode::Recording) {
-        // Check if recording in progress
+    if (m_audacityIntegration && m_audacityIntegration->isRecording()) {
         QMessageBox::StandardButton reply = QMessageBox::question(this, tr("Confirm Exit"),
-            tr("Recording may be in progress. Are you sure you want to exit?"),
+            tr("Recording is currently in progress. Stop and exit?"),
             QMessageBox::Yes | QMessageBox::No);
         if (reply == QMessageBox::No) {
             event->ignore();
             return;
         }
+        m_audacityIntegration->stopRecording();
     }
 
     saveSettings();
@@ -308,8 +344,6 @@ void MainWindow::onModeChanged(int index)
         m_audioEngine->setMode(AudioEngine::Mode::Recording);
         m_currentMode = AppMode::Recording;
         m_statusLabel->setText(tr("Recording Mode"));
-
-        // Auto-setup Mixcast recording when switching to recording mode
         m_audacityIntegration->setupMixcastRecording();
     }
 
@@ -322,8 +356,12 @@ void MainWindow::onAudioSettingsChanged()
 
     m_audioEngine->setSampleRate(settings.sampleRate());
     m_audioEngine->setBufferSize(settings.bufferSize());
-    m_audioEngine->setInputDevice(settings.inputDeviceId());
-    m_audioEngine->setOutputDevice(settings.outputDeviceId());
+    if (!settings.inputDeviceId().isEmpty()) {
+        m_audioEngine->setInputDevice(settings.inputDeviceId());
+    }
+    if (!settings.outputDeviceId().isEmpty()) {
+        m_audioEngine->setOutputDevice(settings.outputDeviceId());
+    }
 }
 
 void MainWindow::onMixcastConnected()
@@ -338,11 +376,10 @@ void MainWindow::onMixcastConnected()
 
 void MainWindow::onMixcastDisconnected()
 {
-    m_statusLabel->setText(tr("Mixcast 4 Disconnected"));
     QLabel* mixcastLabel = statusBar()->findChild<QLabel*>("mixcastStatus");
     if (mixcastLabel) {
         mixcastLabel->setText("Mixcast: Disconnected");
-        mixcastLabel->setStyleSheet("color: #ff4444;");
+        mixcastLabel->setStyleSheet("color: #ffaa44;");
     }
 }
 

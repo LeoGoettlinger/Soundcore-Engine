@@ -1,0 +1,46 @@
+#pragma once
+
+#include <QWidget>
+#include <QComboBox>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QLabel>
+#include <QTableView>
+#include <QStandardItemModel>
+
+class MixxxIntegration;
+
+class StreamingBrowser : public QWidget
+{
+    Q_OBJECT
+public:
+    explicit StreamingBrowser(MixxxIntegration* mixxx, QWidget* parent = nullptr);
+    ~StreamingBrowser() override = default;
+
+signals:
+    void openStreamingSettingsRequested();
+    void statusMessage(const QString& msg);
+
+private slots:
+    void onServiceChanged(int index);
+    void onLoginClicked();
+    void onSearchClicked();
+    void onResultDoubleClicked(const QModelIndex& index);
+    void updateAuthStatus();
+
+private:
+    void setupUi();
+    void loadSelectedRowToDeck(int deck);
+
+    MixxxIntegration* m_mixxx = nullptr;
+    QComboBox* m_serviceCombo = nullptr;
+    QLabel* m_authStatus = nullptr;
+    QPushButton* m_loginBtn = nullptr;
+    QPushButton* m_settingsBtn = nullptr;
+    QComboBox* m_deviceCombo = nullptr;
+    QLineEdit* m_searchEdit = nullptr;
+    QPushButton* m_searchBtn = nullptr;
+    QTableView* m_resultsTable = nullptr;
+    QStandardItemModel* m_model = nullptr;
+    int m_pendingDeckLoad = 1;
+};

@@ -19,6 +19,7 @@ find_package(Qt6 6.4 REQUIRED COMPONENTS
     Sql
     Concurrent
 )
+find_package(Qt6 6.4 QUIET COMPONENTS Test)
 
 # Package dependencies
 find_package(PkgConfig REQUIRED)
@@ -85,6 +86,25 @@ target_link_libraries(SoundcoreEngine PRIVATE
 
 if(JACK_FOUND)
     target_link_libraries(SoundcoreEngine PRIVATE PkgConfig::JACK)
+endif()
+
+if(Qt6Test_FOUND)
+    enable_testing()
+    add_executable(SoundcoreTests tests/test_engines.cpp)
+    target_include_directories(SoundcoreTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(SoundcoreTests PRIVATE
+        Qt6::Test
+        Qt6::Core
+        Qt6::Widgets
+        Qt6::Network
+        Qt6::Sql
+        SoundcoreCore
+        SoundcoreDJ
+        SoundcoreRecording
+        SoundcoreHardware
+        SoundcoreStreaming
+    )
+    add_test(NAME SoundcoreTests COMMAND SoundcoreTests)
 endif()
 
 # Install

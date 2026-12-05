@@ -21,6 +21,7 @@ public:
 
     void setAudioEngine(class AudioEngine* engine);
     void setTrackInfo(const QString& path);
+    void setWaveformPeaks(const QVector<float>& peaks);
     void setPlaying(bool playing);
     void setPosition(double position); // 0.0 - 1.0
     void setBpm(double bpm);

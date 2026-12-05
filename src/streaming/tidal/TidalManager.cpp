@@ -1,13 +1,18 @@
 #include "TidalManager.h"
-#include <QNetworkRequest>
-#include <QNetworkReply>
+#include "core/settings/SettingsManager.h"
+#include "streaming/spotify/SpotifyManager.h" // for PKCE helpers
+#include <QDesktopServices>
+#include <QDir>
+#include <QFile>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QJsonArray>
-#include <QUrlQuery>
-#include <QDesktopServices>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QStandardPaths>
 #include <QTcpServer>
 #include <QTcpSocket>
+#include <QUrlQuery>
 #include <QDebug>
 
 TidalManager& TidalManager::instance()
@@ -16,32 +21,49 @@ TidalManager& TidalManager::instance()
     return manager;
 }
 
+TidalManager::~TidalManager()
+{
+    stopLocalServer();
+}
+
+void TidalManager::reloadCredentials()
+{
+    auto& sm = SettingsManager::instance();
+    m_clientId = sm.tidalClientId().trimmed();
+    m_clientSecret = sm.tidalClientSecret().trimmed();
+    QString savedRedirect = sm.value("streaming/tidal/redirectUri").toString().trimmed();
+    if (!savedRedirect.isEmpty()) {
+        m_redirectUri = savedRedirect;
+    }
+    m_countryCode = sm.value("streaming/tidal/countryCode", "US").toString();
+}
+
 void TidalManager::initialize()
 {
     qInfo() << "Initializing Tidal Manager...";
 
-    QSettings settings;
-    m_clientId = settings.value("streaming/tidal/clientId").toString();
-    m_clientSecret = settings.value("streaming/tidal/clientSecret").toString();
-    m_accessToken = settings.value("streaming/tidal/accessToken").toString();
-    m_refreshToken = settings.value("streaming/tidal/refreshToken").toString();
-    m_userId = settings.value("streaming/tidal/userId").toString();
-    m_countryCode = settings.value("streaming/tidal/countryCode", "US").toString();
+    reloadCredentials();
+    auto& sm = SettingsManager::instance();
+    m_accessToken = sm.value("streaming/tidal/accessToken").toString();
+    m_refreshToken = sm.value("streaming/tidal/refreshToken").toString();
+    m_userId = sm.value("streaming/tidal/userId").toString();
 
-    QString expiryStr = settings.value("streaming/tidal/tokenExpiry").toString();
+    QString expiryStr = sm.value("streaming/tidal/tokenExpiry").toString();
     if (!expiryStr.isEmpty()) {
         m_tokenExpiry = QDateTime::fromString(expiryStr, Qt::ISODate);
     }
 
-    m_networkManager = new QNetworkAccessManager(this);
+    if (!m_networkManager) {
+        m_networkManager = new QNetworkAccessManager(this);
+    }
 
     if (!m_accessToken.isEmpty() && !m_refreshToken.isEmpty()) {
-        if (m_tokenExpiry > QDateTime::currentDateTime().addSecs(60)) {
-            // Setup refresh timer
-            int msUntilExpiry = QDateTime::currentDateTime().msecsTo(m_tokenExpiry);
+        if (m_tokenExpiry.isValid() && m_tokenExpiry > QDateTime::currentDateTime().addSecs(60)) {
+            int msUntilExpiry = static_cast<int>(QDateTime::currentDateTime().msecsTo(m_tokenExpiry));
+            if (m_refreshTimer) m_refreshTimer->deleteLater();
             m_refreshTimer = new QTimer(this);
             m_refreshTimer->setSingleShot(true);
-            m_refreshTimer->setInterval(msUntilExpiry);
+            m_refreshTimer->setInterval(std::max(5000, msUntilExpiry));
             connect(m_refreshTimer, &QTimer::timeout, this, &TidalManager::refreshToken);
             m_refreshTimer->start();
 
@@ -54,63 +76,113 @@ void TidalManager::initialize()
 
 void TidalManager::shutdown()
 {
-    m_accessToken.clear();
-    m_refreshToken.clear();
+    stopLocalServer();
     if (m_refreshTimer) {
         m_refreshTimer->stop();
     }
     qInfo() << "Tidal Manager shutdown";
 }
 
+void TidalManager::logout()
+{
+    m_accessToken.clear();
+    m_refreshToken.clear();
+    m_userId.clear();
+    m_tokenExpiry = QDateTime();
+
+    auto& sm = SettingsManager::instance();
+    sm.setValue("streaming/tidal/accessToken", "");
+    sm.setValue("streaming/tidal/refreshToken", "");
+    sm.setValue("streaming/tidal/userId", "");
+    sm.setValue("streaming/tidal/tokenExpiry", "");
+    sm.save();
+
+    if (m_refreshTimer) m_refreshTimer->stop();
+    stopLocalServer();
+    emit loggedOut();
+}
+
+void TidalManager::stopLocalServer()
+{
+    if (m_localServer) {
+        m_localServer->close();
+        m_localServer->deleteLater();
+        m_localServer = nullptr;
+    }
+}
+
 void TidalManager::authenticate()
 {
-    if (m_clientId.isEmpty() || m_clientSecret.isEmpty()) {
-        emit authenticationFailed("Tidal credentials not configured");
+    reloadCredentials();
+    if (m_clientId.isEmpty()) {
+        emit authenticationFailed("Tidal Client ID not configured. Enter your Tidal Client ID in Settings -> Streaming.");
         return;
     }
 
-    // Start local server for callback
-    QTcpServer* server = new QTcpServer(this);
-    connect(server, &QTcpServer::newConnection, this, [this, server]() {
-        QTcpSocket* socket = server->nextPendingConnection();
+    if (!m_networkManager) {
+        m_networkManager = new QNetworkAccessManager(this);
+    }
+
+    stopLocalServer();
+    m_localServer = new QTcpServer(this);
+    connect(m_localServer, &QTcpServer::newConnection, this, [this]() {
+        QTcpSocket* socket = m_localServer->nextPendingConnection();
         connect(socket, &QTcpSocket::readyRead, this, [this, socket]() {
-            QByteArray request = socket->readAll();
-            QString requestStr = QString::fromUtf8(request);
+            QString requestStr = QString::fromUtf8(socket->readAll());
+            int firstLineEnd = requestStr.indexOf("\r\n");
+            QString firstLine = (firstLineEnd != -1) ? requestStr.left(firstLineEnd) : requestStr;
+            QStringList parts = firstLine.split(' ');
+            if (parts.size() >= 2 && parts[1].startsWith("/callback")) {
+                QUrl reqUrl("http://127.0.0.1" + parts[1]);
+                QUrlQuery q(reqUrl.query());
+                QString code = q.queryItemValue("code");
+                QString error = q.queryItemValue("error");
 
-            if (requestStr.contains("GET /callback")) {
-                int codeStart = requestStr.indexOf("code=");
-                if (codeStart != -1) {
-                    codeStart += 5;
-                    int codeEnd = requestStr.indexOf('&', codeStart);
-                    if (codeEnd == -1) codeEnd = requestStr.indexOf(' ', codeStart);
-                    QString code = requestStr.mid(codeStart, codeEnd - codeStart);
+                QString html;
+                if (!code.isEmpty()) {
+                    html = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
+                           "<html><body style='font-family:sans-serif;text-align:center;padding:40px;'>"
+                           "<h1>Tidal Authentication Successful</h1>"
+                           "<p>You can close this browser tab and return to Soundcore Engine.</p></body></html>";
+                } else {
+                    html = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
+                           "<html><body><h1>Authentication Failed</h1><p>" + error.toHtmlEscaped() + "</p></body></html>";
+                }
+                socket->write(html.toUtf8());
+                socket->flush();
+                socket->disconnectFromHost();
 
-                    QString response = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n"
-                                       "<html><body><h1>Tidal Authentication Successful!</h1>"
-                                       "<p>You can close this window.</p></body></html>";
-                    socket->write(response.toUtf8());
-                    socket->disconnectFromHost();
-
+                stopLocalServer();
+                if (!code.isEmpty()) {
                     exchangeCodeForToken(code);
+                } else {
+                    emit authenticationFailed(error.isEmpty() ? "Authorization cancelled" : error);
                 }
             }
         });
     });
 
-    if (!server->listen(QHostAddress::LocalHost, 8889)) {
-        emit authenticationFailed("Failed to start local server");
+    QUrl rUrl(m_redirectUri);
+    quint16 port = static_cast<quint16>(rUrl.port(8889));
+    if (!m_localServer->listen(QHostAddress::LocalHost, port)) {
+        emit authenticationFailed("Failed to start local Tidal auth server on port " + QString::number(port));
+        stopLocalServer();
         return;
     }
 
-    // Tidal OAuth2 authorization URL
-    QUrl authUrl("https://auth.tidal.com/v1/oauth2/authorize");
+    m_codeVerifier = SpotifyAuth::generateCodeVerifier();
+
+    QUrl authUrl("https://login.tidal.com/authorize");
     QUrlQuery query;
     query.addQueryItem("client_id", m_clientId);
     query.addQueryItem("response_type", "code");
-    query.addQueryItem("redirect_uri", "http://localhost:8889/callback");
-    query.addQueryItem("scope", "playback streaming user.read");
+    query.addQueryItem("redirect_uri", m_redirectUri);
+    query.addQueryItem("code_challenge_method", "S256");
+    query.addQueryItem("code_challenge", SpotifyAuth::generateCodeChallenge(m_codeVerifier));
+    query.addQueryItem("scope", "user.read playback");
     authUrl.setQuery(query);
 
+    qInfo() << "Opening Tidal PKCE auth URL:" << authUrl.toString();
     QDesktopServices::openUrl(authUrl);
 }
 
@@ -120,42 +192,52 @@ void TidalManager::exchangeCodeForToken(const QString& code)
     QNetworkRequest request(url);
     request.setHeader(QNetworkRequest::ContentTypeHeader, "application/x-www-form-urlencoded");
 
-    QByteArray credentials = QString("%1:%2").arg(m_clientId, m_clientSecret).toUtf8().toBase64();
-    request.setRawHeader("Authorization", "Basic " + credentials);
+    if (!m_clientSecret.isEmpty()) {
+        QByteArray credentials = QString("%1:%2").arg(m_clientId, m_clientSecret).toUtf8().toBase64();
+        request.setRawHeader("Authorization", "Basic " + credentials);
+    }
 
     QUrlQuery postData;
     postData.addQueryItem("grant_type", "authorization_code");
+    postData.addQueryItem("client_id", m_clientId);
     postData.addQueryItem("code", code);
-    postData.addQueryItem("redirect_uri", "http://localhost:8889/callback");
+    postData.addQueryItem("redirect_uri", m_redirectUri);
+    if (!m_codeVerifier.isEmpty()) {
+        postData.addQueryItem("code_verifier", m_codeVerifier);
+    }
 
     QNetworkReply* reply = m_networkManager->post(request, postData.toString(QUrl::FullyEncoded).toUtf8());
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        QByteArray body = reply->readAll();
         if (reply->error() == QNetworkReply::NoError) {
-            QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
+            QJsonDocument doc = QJsonDocument::fromJson(body);
             QJsonObject obj = doc.object();
 
             m_accessToken = obj["access_token"].toString();
-            m_refreshToken = obj["refresh_token"].toString();
-            m_userId = obj["user_id"].toString();
+            if (!obj["refresh_token"].toString().isEmpty()) {
+                m_refreshToken = obj["refresh_token"].toString();
+            }
+            m_userId = obj["user_id"].toVariant().toString();
             int expiresIn = obj["expires_in"].toInt(3600);
-            m_tokenExpiry = QDateTime::currentDateTime().addSecs(expiresIn - 60);
+            m_tokenExpiry = QDateTime::currentDateTime().addSecs(std::max(60, expiresIn - 60));
 
-            QSettings settings;
-            settings.setValue("streaming/tidal/accessToken", m_accessToken);
-            settings.setValue("streaming/tidal/refreshToken", m_refreshToken);
-            settings.setValue("streaming/tidal/userId", m_userId);
-            settings.setValue("streaming/tidal/tokenExpiry", m_tokenExpiry.toString(Qt::ISODate));
+            auto& sm = SettingsManager::instance();
+            sm.setValue("streaming/tidal/accessToken", m_accessToken);
+            sm.setValue("streaming/tidal/refreshToken", m_refreshToken);
+            sm.setValue("streaming/tidal/userId", m_userId);
+            sm.setValue("streaming/tidal/tokenExpiry", m_tokenExpiry.toString(Qt::ISODate));
+            sm.save();
 
             if (m_refreshTimer) m_refreshTimer->deleteLater();
             m_refreshTimer = new QTimer(this);
             m_refreshTimer->setSingleShot(true);
-            m_refreshTimer->setInterval(expiresIn * 1000 - 60000);
+            m_refreshTimer->setInterval(std::max(30000, (expiresIn - 60) * 1000));
             connect(m_refreshTimer, &QTimer::timeout, this, &TidalManager::refreshToken);
             m_refreshTimer->start();
 
             emit authenticated();
         } else {
-            emit authenticationFailed(reply->readAll());
+            emit authenticationFailed(QString::fromUtf8(body));
         }
         reply->deleteLater();
     });
@@ -163,19 +245,27 @@ void TidalManager::exchangeCodeForToken(const QString& code)
 
 void TidalManager::refreshToken()
 {
-    if (m_refreshToken.isEmpty())
+    reloadCredentials();
+    if (m_refreshToken.isEmpty() || m_clientId.isEmpty())
         return;
+
+    if (!m_networkManager) {
+        m_networkManager = new QNetworkAccessManager(this);
+    }
 
     QUrl url("https://auth.tidal.com/v1/oauth2/token");
     QNetworkRequest request(url);
     request.setHeader(QNetworkRequest::ContentTypeHeader, "application/x-www-form-urlencoded");
 
-    QByteArray credentials = QString("%1:%2").arg(m_clientId, m_clientSecret).toUtf8().toBase64();
-    request.setRawHeader("Authorization", "Basic " + credentials);
+    if (!m_clientSecret.isEmpty()) {
+        QByteArray credentials = QString("%1:%2").arg(m_clientId, m_clientSecret).toUtf8().toBase64();
+        request.setRawHeader("Authorization", "Basic " + credentials);
+    }
 
     QUrlQuery postData;
     postData.addQueryItem("grant_type", "refresh_token");
     postData.addQueryItem("refresh_token", m_refreshToken);
+    postData.addQueryItem("client_id", m_clientId);
 
     QNetworkReply* reply = m_networkManager->post(request, postData.toString(QUrl::FullyEncoded).toUtf8());
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
@@ -185,58 +275,93 @@ void TidalManager::refreshToken()
 
             m_accessToken = obj["access_token"].toString();
             int expiresIn = obj["expires_in"].toInt(3600);
-            m_tokenExpiry = QDateTime::currentDateTime().addSecs(expiresIn - 60);
+            m_tokenExpiry = QDateTime::currentDateTime().addSecs(std::max(60, expiresIn - 60));
 
-            QSettings settings;
-            settings.setValue("streaming/tidal/accessToken", m_accessToken);
-            settings.setValue("streaming/tidal/tokenExpiry", m_tokenExpiry.toString(Qt::ISODate));
+            auto& sm = SettingsManager::instance();
+            sm.setValue("streaming/tidal/accessToken", m_accessToken);
+            sm.setValue("streaming/tidal/tokenExpiry", m_tokenExpiry.toString(Qt::ISODate));
+            sm.save();
 
             if (m_refreshTimer) {
-                m_refreshTimer->setInterval(expiresIn * 1000 - 60000);
+                m_refreshTimer->setInterval(std::max(30000, (expiresIn - 60) * 1000));
                 m_refreshTimer->start();
             }
         } else {
             qWarning() << "Tidal token refresh failed:" << reply->readAll();
-            authenticate(); // Re-authenticate
+            emit authenticationFailed("Tidal session expired; please log in again.");
         }
         reply->deleteLater();
     });
 }
 
-void TidalManager::makeAuthenticatedRequest(const QUrl& url, const QByteArray& data, const QString& method)
+QVector<TidalManager::Track> TidalManager::parseSearchResponse(const QByteArray& json)
 {
-    QNetworkRequest request(url);
-    request.setRawHeader("Authorization", "Bearer " + m_accessToken.toUtf8());
-    request.setRawHeader("X-Tidal-Token", m_accessToken.toUtf8());
-    request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+    QJsonDocument doc = QJsonDocument::fromJson(json);
+    QJsonObject obj = doc.object();
 
-    QNetworkReply* reply = nullptr;
-    if (method == "POST") {
-        reply = m_networkManager->post(request, data);
-    } else if (method == "PUT") {
-        reply = m_networkManager->put(request, data);
-    } else if (method == "DELETE") {
-        reply = m_networkManager->deleteResource(request);
+    QJsonArray items;
+    if (obj.contains("tracks") && obj["tracks"].isObject()) {
+        items = obj["tracks"].toObject()["items"].toArray();
     } else {
-        reply = m_networkManager->get(request);
+        items = obj["items"].toArray();
     }
 
-    // Caller must connect to finished signal
+    QVector<Track> tracks;
+    tracks.reserve(items.size());
+
+    for (const QJsonValue& val : items) {
+        QJsonObject trackObj = val.toObject();
+        // Handle both direct v1 track objects and JSON:API resource wrappers
+        QJsonObject attrs = trackObj.contains("attributes") ? trackObj["attributes"].toObject() : trackObj;
+
+        Track track;
+        track.id = trackObj["id"].toVariant().toString();
+        track.title = attrs["title"].toString();
+        track.duration = attrs["duration"].toInt();
+        track.explicitContent = attrs["explicit"].toBool();
+        track.audioQuality = attrs["audioQuality"].toString();
+
+        if (attrs.contains("artist")) {
+            track.artist = attrs["artist"].toObject()["name"].toString();
+        } else if (attrs.contains("artists")) {
+            QStringList names;
+            for (const auto& av : attrs["artists"].toArray()) {
+                names << av.toObject()["name"].toString();
+            }
+            track.artist = names.join(", ");
+        }
+
+        if (attrs.contains("album")) {
+            QJsonObject albumObj = attrs["album"].toObject();
+            track.album = albumObj["title"].toString();
+            if (albumObj["cover"].isString()) {
+                QString uuid = albumObj["cover"].toString();
+                uuid.replace('-', '/');
+                track.albumArtUrl = QString("https://resources.tidal.com/images/%1/320x320.jpg").arg(uuid);
+            } else if (albumObj["cover"].isArray()) {
+                QJsonArray images = albumObj["cover"].toArray();
+                if (!images.isEmpty()) track.albumArtUrl = images.last().toObject()["url"].toString();
+            }
+        }
+
+        tracks.append(track);
+    }
+
+    return tracks;
 }
 
 void TidalManager::search(const QString& query, int limit, int offset)
 {
     if (!isAuthenticated()) {
-        emit errorOccurred("Not authenticated");
+        emit errorOccurred("Not authenticated with Tidal");
         return;
     }
 
-    QUrl url("https://api.tidal.com/v1/search");
+    QUrl url("https://api.tidal.com/v1/search/tracks");
     QUrlQuery queryParams;
     queryParams.addQueryItem("query", query);
     queryParams.addQueryItem("limit", QString::number(limit));
     queryParams.addQueryItem("offset", QString::number(offset));
-    queryParams.addQueryItem("type", "TRACKS");
     queryParams.addQueryItem("countryCode", m_countryCode);
     url.setQuery(queryParams);
 
@@ -246,36 +371,10 @@ void TidalManager::search(const QString& query, int limit, int offset)
     QNetworkReply* reply = m_networkManager->get(request);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         if (reply->error() == QNetworkReply::NoError) {
-            QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
-            QJsonObject obj = doc.object();
-            QJsonArray items = obj["items"].toArray();
-
-            QVector<Track> tracks;
-            for (const QJsonValue& val : items) {
-                QJsonObject trackObj = val.toObject();
-                Track track;
-                track.id = trackObj["id"].toString();
-                track.title = trackObj["title"].toString();
-                track.duration = trackObj["duration"].toInt();
-                track.explicitContent = trackObj["explicit"].toBool();
-                track.audioQuality = trackObj["audioQuality"].toString();
-
-                QJsonObject artistObj = trackObj["artist"].toObject();
-                track.artist = artistObj["name"].toString();
-
-                QJsonObject albumObj = trackObj["album"].toObject();
-                track.album = albumObj["title"].toString();
-                QJsonArray images = albumObj["cover"].toArray();
-                if (!images.isEmpty()) {
-                    track.albumArtUrl = images.last().toObject()["url"].toString();
-                }
-
-                tracks.append(track);
-            }
-
+            QVector<Track> tracks = parseSearchResponse(reply->readAll());
             emit searchResults(tracks);
         } else {
-            emit errorOccurred(reply->errorString());
+            emit errorOccurred(reply->errorString() + ": " + QString::fromUtf8(reply->readAll()));
         }
         reply->deleteLater();
     });
@@ -296,56 +395,98 @@ void TidalManager::getTrack(const QString& trackId)
     QNetworkReply* reply = m_networkManager->get(request);
     connect(reply, &QNetworkReply::finished, this, [this, reply]() {
         if (reply->error() == QNetworkReply::NoError) {
-            QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
-            QJsonObject trackObj = doc.object();
+            QJsonObject trackObj = QJsonDocument::fromJson(reply->readAll()).object();
 
             Track track;
-            track.id = trackObj["id"].toString();
+            track.id = trackObj["id"].toVariant().toString();
             track.title = trackObj["title"].toString();
             track.duration = trackObj["duration"].toInt();
             track.explicitContent = trackObj["explicit"].toBool();
             track.audioQuality = trackObj["audioQuality"].toString();
-
-            QJsonObject artistObj = trackObj["artist"].toObject();
-            track.artist = artistObj["name"].toString();
-
-            QJsonObject albumObj = trackObj["album"].toObject();
-            track.album = albumObj["title"].toString();
+            track.artist = trackObj["artist"].toObject()["name"].toString();
+            track.album = trackObj["album"].toObject()["title"].toString();
 
             emit trackLoaded(track);
+        } else {
+            emit errorOccurred(reply->errorString());
         }
         reply->deleteLater();
     });
 }
 
-void TidalManager::play(const QString& trackId)
+void TidalManager::play(const QString& trackId, const QString& title)
 {
-    // Tidal playback requires their proprietary player SDK
-    // This is a placeholder for integration
-    qInfo() << "Tidal playback requested for:" << trackId;
-    emit playbackStarted(trackId);
+    if (!isAuthenticated()) {
+        emit errorOccurred("Not authenticated with Tidal");
+        return;
+    }
+
+    QUrl url(QString("https://api.tidal.com/v1/tracks/%1/playbackinfopostpaywall").arg(trackId));
+    QUrlQuery q;
+    q.addQueryItem("audioquality", "HIGH");
+    q.addQueryItem("playbackmode", "STREAM");
+    q.addQueryItem("assetpresentation", "FULL");
+    q.addQueryItem("countryCode", m_countryCode);
+    url.setQuery(q);
+
+    QNetworkRequest req(url);
+    req.setRawHeader("Authorization", "Bearer " + m_accessToken.toUtf8());
+
+    QNetworkReply* reply = m_networkManager->get(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, trackId, title]() {
+        if (reply->error() != QNetworkReply::NoError) {
+            emit errorOccurred("Tidal stream lookup failed: " + reply->errorString());
+            reply->deleteLater();
+            return;
+        }
+        QJsonObject obj = QJsonDocument::fromJson(reply->readAll()).object();
+        QString manifestB64 = obj["manifest"].toString();
+        QJsonObject manifest = QJsonDocument::fromJson(QByteArray::fromBase64(manifestB64.toUtf8())).object();
+        QJsonArray urls = manifest["urls"].toArray();
+        if (urls.isEmpty()) {
+            emit errorOccurred("No playable stream URL returned by Tidal for this track.");
+            reply->deleteLater();
+            return;
+        }
+        QString streamUrl = urls.first().toString();
+        QNetworkReply* dlReply = m_networkManager->get(QNetworkRequest(QUrl(streamUrl)));
+        connect(dlReply, &QNetworkReply::finished, this, [this, dlReply, trackId, title]() {
+            if (dlReply->error() == QNetworkReply::NoError) {
+                QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::TempLocation) + "/soundcore_cache";
+                QDir().mkpath(cacheDir);
+                QString outPath = cacheDir + "/tidal_" + trackId + ".m4a";
+                QFile f(outPath);
+                if (f.open(QIODevice::WriteOnly)) {
+                    f.write(dlReply->readAll());
+                    f.close();
+                    emit streamReady(outPath, title);
+                    emit playbackStarted(trackId);
+                }
+            } else {
+                emit errorOccurred("Tidal audio download failed: " + dlReply->errorString());
+            }
+            dlReply->deleteLater();
+        });
+        reply->deleteLater();
+    });
 }
 
 void TidalManager::pause()
 {
-    qInfo() << "Tidal pause requested";
     emit playbackPaused();
 }
 
 void TidalManager::stop()
 {
-    pause();
     emit playbackStopped();
 }
 
 void TidalManager::seek(int position)
 {
-    Q_UNUSED(position);
-    qInfo() << "Tidal seek requested";
+    emit positionChanged(position);
 }
 
 void TidalManager::setVolume(float volume)
 {
     Q_UNUSED(volume);
-    qInfo() << "Tidal volume change requested";
 }

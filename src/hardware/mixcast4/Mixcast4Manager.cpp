@@ -1,10 +1,13 @@
 #include "Mixcast4Manager.h"
 #include "Mixcast4HID.h"
+#include "core/settings/SettingsManager.h"
 #include <QDebug>
-#include <QTimer>
-#include <QSettings>
-#include <QStandardPaths>
 #include <QDir>
+#include <QFile>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QStandardPaths>
+#include <QTimer>
 
 Mixcast4Manager& Mixcast4Manager::instance()
 {
@@ -35,18 +38,19 @@ bool Mixcast4Manager::initialize()
 {
     qInfo() << "Initializing Mixcast 4 Manager...";
 
-    // Load settings
-    QSettings settings;
-    m_autoConnect = settings.value("mixcast/autoConnect", true).toBool();
+    m_autoConnect = SettingsManager::instance().mixcastAutoConnect();
 
-    // Load presets
     QString presetDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/mixcast_presets";
     QDir dir(presetDir);
     if (dir.exists()) {
-        for (const QString& file : dir.entryList(QStringList() << "*.json", QDir::Files)) {
-            QString name = file;
-            name.chop(5); // Remove .json
-            m_presets[name] = QMap<QString, QVariant>(); // Would load from file
+        for (const QString& fileName : dir.entryList(QStringList() << "*.json", QDir::Files)) {
+            QFile f(dir.filePath(fileName));
+            if (f.open(QIODevice::ReadOnly)) {
+                QJsonObject obj = QJsonDocument::fromJson(f.readAll()).object();
+                QString name = fileName;
+                name.chop(5);
+                m_presets[name] = obj.toVariantMap();
+            }
         }
     }
 
@@ -59,13 +63,20 @@ bool Mixcast4Manager::initialize()
 
 void Mixcast4Manager::shutdown()
 {
-    m_hid->close();
+    if (m_hid) {
+        m_hid->close();
+    }
     qInfo() << "Mixcast 4 Manager shutdown";
+}
+
+void Mixcast4Manager::refreshDevices()
+{
+    autoDetectAndConnect();
 }
 
 bool Mixcast4Manager::setChannelStrip(int channel, const QString& parameter, const QVariant& value)
 {
-    if (!m_hid->isOpen())
+    if (!m_hid || !m_hid->isOpen())
         return false;
 
     bool ok = false;
@@ -123,6 +134,9 @@ QVariant Mixcast4Manager::getChannelStrip(int channel, const QString& parameter)
 
 bool Mixcast4Manager::savePreset(const QString& name)
 {
+    if (name.trimmed().isEmpty())
+        return false;
+
     QMap<QString, QVariant> preset;
     for (int ch = 0; ch < 14; ++ch) {
         const auto& state = m_hid->channelState(ch);
@@ -133,21 +147,11 @@ bool Mixcast4Manager::savePreset(const QString& name)
         preset[prefix + "eqMid"] = state.eqMid;
         preset[prefix + "eqLow"] = state.eqLow;
         preset[prefix + "pan"] = state.pan;
-        preset[prefix + "hpEnabled"] = state.hpEnabled;
-        preset[prefix + "hpFreq"] = state.hpFreq;
-        preset[prefix + "compEnabled"] = state.compEnabled;
-        preset[prefix + "compThreshold"] = state.compThreshold;
-        preset[prefix + "compRatio"] = state.compRatio;
-        preset[prefix + "gateEnabled"] = state.gateEnabled;
     }
 
-    // Global
     const auto& g = m_hid->globalState();
     preset["masterGain"] = g.masterGain;
     preset["masterMute"] = g.masterMute;
-    for (int i = 0; i < 4; ++i) {
-        preset[QString("hp%1Level").arg(i + 1)] = g.soundpads[i].level;
-    }
     preset["monitorLevel"] = g.monitorLevel;
     preset["monitorMute"] = g.monitorMute;
     preset["monitorMono"] = g.monitorMono;
@@ -155,12 +159,11 @@ bool Mixcast4Manager::savePreset(const QString& name)
 
     m_presets[name] = preset;
 
-    // Save to file
     QString presetDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/mixcast_presets";
     QDir().mkpath(presetDir);
     QFile file(presetDir + "/" + name + ".json");
     if (file.open(QIODevice::WriteOnly)) {
-        // TODO: Write JSON
+        file.write(QJsonDocument(QJsonObject::fromVariantMap(preset)).toJson());
         file.close();
     }
 
@@ -173,14 +176,15 @@ bool Mixcast4Manager::loadPreset(const QString& name)
         return false;
 
     const auto& preset = m_presets[name];
-
-    // For now, just emit change signals
     for (int ch = 0; ch < 14; ++ch) {
-        emit channelChanged(ch, "gain", preset.value(QString("ch%1_gain").arg(ch), 1.0f));
-        emit channelChanged(ch, "mute", preset.value(QString("ch%1_mute").arg(ch), false));
-        // ... etc
+        QString prefix = QString("ch%1_").arg(ch);
+        setChannelStrip(ch, "gain", preset.value(prefix + "gain", 1.0f));
+        setChannelStrip(ch, "mute", preset.value(prefix + "mute", false));
+        setChannelStrip(ch, "eqHigh", preset.value(prefix + "eqHigh", 0.0f));
+        setChannelStrip(ch, "eqMid", preset.value(prefix + "eqMid", 0.0f));
+        setChannelStrip(ch, "eqLow", preset.value(prefix + "eqLow", 0.0f));
+        setChannelStrip(ch, "pan", preset.value(prefix + "pan", 0.0f));
     }
-
     return true;
 }
 
@@ -192,8 +196,7 @@ QStringList Mixcast4Manager::availablePresets() const
 void Mixcast4Manager::setAutoConnect(bool enabled)
 {
     m_autoConnect = enabled;
-    QSettings settings;
-    settings.setValue("mixcast/autoConnect", enabled);
+    SettingsManager::instance().setMixcastAutoConnect(enabled);
 }
 
 bool Mixcast4Manager::autoConnect() const
@@ -203,7 +206,6 @@ bool Mixcast4Manager::autoConnect() const
 
 void Mixcast4Manager::onHidStateChanged()
 {
-    // Full state refresh - emit individual changes
     for (int ch = 0; ch < 14; ++ch) {
         const auto& state = m_hid->channelState(ch);
         emit channelChanged(ch, "fader", state.fader);
@@ -278,5 +280,5 @@ void Mixcast4Manager::autoDetectAndConnect()
             }
         }
     }
-    qWarning() << "Mixcast 4 not found. Please connect device.";
+    qInfo() << "Mixcast 4 hardware not detected (running with standard audio I/O).";
 }

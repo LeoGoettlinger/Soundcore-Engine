@@ -1,22 +1,29 @@
 #include "LibraryBrowser.h"
 #include "MixxxIntegration.h"
-#include <QVBoxLayout>
+#include "core/settings/SettingsManager.h"
+#include <QDateTime>
+#include <QDebug>
+#include <QFileDialog>
+#include <QFileInfo>
 #include <QHBoxLayout>
 #include <QHeaderView>
-#include <QSortFilterProxyModel>
 #include <QMenu>
-#include <QAction>
-#include <QFileDialog>
-#include <QStandardPaths>
-#include <QDebug>
+#include <QPushButton>
+#include <QSortFilterProxyModel>
 #include <QSplitter>
-#include <QDateTime>
+#include <QStandardPaths>
+#include <QVBoxLayout>
 
 LibraryBrowser::LibraryBrowser(MixxxIntegration* mixxx, QWidget* parent)
     : QWidget(parent), m_mixxx(mixxx)
 {
     setupUi();
     populateCrates();
+    populateTracks(tr("All Tracks"));
+
+    if (m_mixxx) {
+        connect(m_mixxx, &MixxxIntegration::libraryUpdated, this, &LibraryBrowser::refreshLibrary);
+    }
 }
 
 LibraryBrowser::~LibraryBrowser() = default;
@@ -27,14 +34,35 @@ void LibraryBrowser::setupUi()
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(4);
 
-    // Search
+    // Search + Add Folder / Rescan buttons
+    auto* topBar = new QHBoxLayout();
     m_searchBox = new QLineEdit();
-    m_searchBox->setPlaceholderText(tr("Search..."));
+    m_searchBox->setPlaceholderText(tr("Search local library..."));
     m_searchBox->setClearButtonEnabled(true);
     connect(m_searchBox, &QLineEdit::textChanged, this, &LibraryBrowser::onSearchTextChanged);
-    layout->addWidget(m_searchBox);
+    topBar->addWidget(m_searchBox, 1);
 
-    // Splitter for crates and tracks
+    auto* addFolderBtn = new QPushButton(tr("+Folder"), this);
+    addFolderBtn->setToolTip(tr("Add music folder and scan"));
+    connect(addFolderBtn, &QPushButton::clicked, this, [this]() {
+        QString dir = QFileDialog::getExistingDirectory(this, tr("Add Music Folder"),
+            QStandardPaths::writableLocation(QStandardPaths::MusicLocation));
+        if (!dir.isEmpty()) {
+            auto& sm = SettingsManager::instance();
+            QStringList paths = sm.musicLibraryPaths();
+            if (!paths.contains(dir)) {
+                paths << dir;
+                sm.setMusicLibraryPaths(paths);
+                sm.save();
+            }
+            if (m_mixxx) {
+                m_mixxx->scanLibrary(paths);
+            }
+        }
+    });
+    topBar->addWidget(addFolderBtn);
+    layout->addLayout(topBar);
+
     auto* splitter = new QSplitter(Qt::Vertical);
     layout->addWidget(splitter, 1);
 
@@ -42,27 +70,12 @@ void LibraryBrowser::setupUi()
     m_crateTree = new QTreeView();
     m_crateTree->setHeaderHidden(true);
     m_crateTree->setAlternatingRowColors(true);
-    m_crateTree->setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(m_crateTree, &QTreeView::customContextMenuRequested, this, [this](const QPoint& pos) {
-        QModelIndex index = m_crateTree->indexAt(pos);
-        if (index.isValid()) {
-            QMenu menu;
-            menu.addAction(tr("Load to Deck 1"), this, [this, index]() { emit addToDeckRequested(1, ""); });
-            menu.addAction(tr("Load to Deck 2"), this, [this, index]() { emit addToDeckRequested(2, ""); });
-            menu.addAction(tr("Load to Deck 3"), this, [this, index]() { emit addToDeckRequested(3, ""); });
-            menu.addAction(tr("Load to Deck 4"), this, [this, index]() { emit addToDeckRequested(4, ""); });
-            menu.addSeparator();
-            menu.addAction(tr("Add to Playlist"), this, [](){});
-            menu.addAction(tr("Remove from Crate"), this, [](){});
-            menu.exec(m_crateTree->viewport()->mapToGlobal(pos));
-        }
-    });
-    connect(m_crateTree->selectionModel(), &QItemSelectionModel::selectionChanged,
-            this, &LibraryBrowser::onCrateSelectionChanged);
 
     m_crateModel = new QStandardItemModel();
     m_crateModel->setHorizontalHeaderLabels({tr("Library")});
     m_crateTree->setModel(m_crateModel);
+    connect(m_crateTree->selectionModel(), &QItemSelectionModel::selectionChanged,
+            this, &LibraryBrowser::onCrateSelectionChanged);
     splitter->addWidget(m_crateTree);
 
     // Track table
@@ -79,68 +92,44 @@ void LibraryBrowser::setupUi()
     connect(m_trackTable, &QTableView::customContextMenuRequested, this, [this](const QPoint& pos) {
         QModelIndex index = m_trackTable->indexAt(pos);
         if (index.isValid()) {
+            QString path = m_trackFilter->mapToSource(index).data(Qt::UserRole).toString();
             QMenu menu;
-            menu.addAction(tr("Load to Deck 1"), this, [this, index]() {
-                QString path = m_trackFilter->mapToSource(index).data(Qt::UserRole).toString();
-                emit addToDeckRequested(1, path);
-            });
-            menu.addAction(tr("Load to Deck 2"), this, [this, index]() {
-                QString path = m_trackFilter->mapToSource(index).data(Qt::UserRole).toString();
-                emit addToDeckRequested(2, path);
-            });
-            menu.addAction(tr("Load to Deck 3"), this, [this, index]() {
-                QString path = m_trackFilter->mapToSource(index).data(Qt::UserRole).toString();
-                emit addToDeckRequested(3, path);
-            });
-            menu.addAction(tr("Load to Deck 4"), this, [this, index]() {
-                QString path = m_trackFilter->mapToSource(index).data(Qt::UserRole).toString();
-                emit addToDeckRequested(4, path);
-            });
-            menu.addSeparator();
-            menu.addAction(tr("Play"), this, [this, index]() {
-                QString path = m_trackFilter->mapToSource(index).data(Qt::UserRole).toString();
-                emit trackSelected(path);
-            });
-            menu.addAction(tr("Add to Playlist"), this, [](){});
-            menu.addAction(tr("Edit Tags"), this, [](){});
-            menu.addAction(tr("Analyze BPM/Key"), this, [](){});
+            for (int d = 1; d <= 4; ++d) {
+                menu.addAction(tr("Load to Deck %1").arg(d), this, [this, d, path]() {
+                    emit addToDeckRequested(d, path);
+                });
+            }
             menu.exec(m_trackTable->viewport()->mapToGlobal(pos));
         }
     });
     connect(m_trackTable, &QTableView::doubleClicked, this, &LibraryBrowser::onTrackDoubleClicked);
 
     m_trackModel = new QStandardItemModel();
-    m_trackModel->setHorizontalHeaderLabels({tr("Title"), tr("Artist"), tr("Album"), tr("BPM"), tr("Key"), tr("Duration"), tr("Added")});
-    m_trackTable->setModel(m_trackModel);
+    m_trackModel->setHorizontalHeaderLabels({tr("Title"), tr("Artist"), tr("Album"), tr("Duration")});
 
     m_trackFilter = new QSortFilterProxyModel(this);
     m_trackFilter->setSourceModel(m_trackModel);
     m_trackFilter->setFilterCaseSensitivity(Qt::CaseInsensitive);
-    m_trackFilter->setFilterKeyColumn(-1); // Search all columns
+    m_trackFilter->setFilterKeyColumn(-1);
     m_trackTable->setModel(m_trackFilter);
 
     splitter->addWidget(m_trackTable);
-    splitter->setSizes({200, 400});
+    splitter->setSizes({140, 420});
 }
 
 void LibraryBrowser::populateCrates()
 {
     m_crateModel->clear();
     m_crateModel->setHorizontalHeaderLabels({tr("Library")});
-
     auto* root = m_crateModel->invisibleRootItem();
 
-    // Main categories
-    QStringList categories = {tr("Tracks"), tr("Playlists"), tr("Crates"), tr("History"), tr("Recordings")};
+    QStringList categories = {tr("All Tracks"), tr("Recordings")};
     for (const QString& cat : categories) {
         auto* item = new QStandardItem(cat);
         item->setEditable(false);
         item->setData(cat, Qt::UserRole);
         root->appendRow(item);
     }
-
-    // Expand first item
-    m_crateTree->expand(m_crateModel->index(0, 0));
 }
 
 void LibraryBrowser::onCrateSelectionChanged(const QItemSelection& selected, const QItemSelection&)
@@ -156,35 +145,26 @@ void LibraryBrowser::onCrateSelectionChanged(const QItemSelection& selected, con
 void LibraryBrowser::populateTracks(const QString& crateName)
 {
     m_trackModel->clear();
-    m_trackModel->setHorizontalHeaderLabels({tr("Title"), tr("Artist"), tr("Album"), tr("BPM"), tr("Key"), tr("Duration"), tr("Added")});
+    m_trackModel->setHorizontalHeaderLabels({tr("Title"), tr("Artist"), tr("Album"), tr("Duration")});
 
-    // In real implementation, query Mixxx library database
-    // For now, generate dummy data based on crate
-    int trackCount = 20;
-    if (crateName == tr("Recordings")) trackCount = 5;
-
-    for (int i = 0; i < trackCount; ++i) {
-        QString title = QString("%1 Track %2").arg(crateName).arg(i + 1);
-        QString artist = QString("Artist %1").arg((i % 5) + 1);
-        QString album = QString("Album %1").arg((i / 5) + 1);
-        double bpm = 120.0 + (i * 3.7);
-        QString key = QString("%1%2").arg("ABCDEFG"[i % 7]).arg(i % 2 == 0 ? "m" : "");
-        int durationSec = 180 + (i * 15);
-        QString duration = QString("%1:%2").arg(durationSec / 60).arg(durationSec % 60, 2, 10, QChar('0'));
+    if (!m_mixxx) return;
+    const auto tracks = m_mixxx->libraryTracks();
+    for (const auto& t : tracks) {
+        if (crateName == tr("Recordings") && !t.filePath.contains("mix", Qt::CaseInsensitive) &&
+            !t.filePath.contains("rec", Qt::CaseInsensitive)) {
+            continue;
+        }
+        int sec = static_cast<int>(t.durationSeconds);
+        QString dur = QString("%1:%2").arg(sec / 60).arg(sec % 60, 2, 10, QChar('0'));
 
         QList<QStandardItem*> row;
-        row << new QStandardItem(title);
-        row << new QStandardItem(artist);
-        row << new QStandardItem(album);
-        row << new QStandardItem(QString::number(bpm, 'f', 1));
-        row << new QStandardItem(key);
-        row << new QStandardItem(duration);
-        row << new QStandardItem(QDateTime::currentDateTime().addDays(-i).toString("yyyy-MM-dd"));
-
-        QString filePath = QString("/music/%1/%2.mp3").arg(crateName, title);
+        row << new QStandardItem(t.title)
+            << new QStandardItem(t.artist)
+            << new QStandardItem(t.album)
+            << new QStandardItem(dur);
         for (auto* item : row) {
             item->setEditable(false);
-            item->setData(filePath, Qt::UserRole);
+            item->setData(t.filePath, Qt::UserRole);
         }
         m_trackModel->appendRow(row);
     }
@@ -217,6 +197,5 @@ void LibraryBrowser::applySearchFilter(const QString& filter)
 
 void LibraryBrowser::refreshLibrary()
 {
-    populateCrates();
     populateTracks(m_currentCrate);
 }

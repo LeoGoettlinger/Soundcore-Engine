@@ -1,18 +1,22 @@
 #include "DeckWidget.h"
+#include "MixxxIntegration.h"
 #include "WaveformWidget.h"
-#include <QVBoxLayout>
+#include <QFileDialog>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
 #include <QSlider>
+#include <QStandardPaths>
 #include <QStyle>
+#include <QVBoxLayout>
 #include <QDebug>
 
 DeckWidget::DeckWidget(int deckNumber, MixxxIntegration* mixxx, QWidget* parent)
     : QWidget(parent), m_deckNumber(deckNumber), m_mixxx(mixxx)
 {
     setupUi();
-    setMinimumWidth(280);
+    setMinimumWidth(220);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
 }
 
@@ -26,8 +30,18 @@ void DeckWidget::setAudioEngine(class AudioEngine* engine)
 
 void DeckWidget::setTrackInfo(const QString& path)
 {
-    QString name = QFileInfo(path).baseName();
-    if (m_trackLabel) m_trackLabel->setText(name);
+    QString name = QFileInfo(path).completeBaseName();
+    if (m_trackLabel) {
+        m_trackLabel->setText(name.isEmpty() ? QString("Deck %1").arg(m_deckNumber) : name);
+        m_trackLabel->setToolTip(path);
+    }
+}
+
+void DeckWidget::setWaveformPeaks(const QVector<float>& peaks)
+{
+    if (m_waveform) {
+        m_waveform->setWaveformData(peaks);
+    }
 }
 
 void DeckWidget::setPlaying(bool playing)
@@ -54,31 +68,42 @@ void DeckWidget::setKey(const QString& key)
 void DeckWidget::setupUi()
 {
     auto* mainLayout = new QVBoxLayout(this);
-    mainLayout->setContentsMargins(4, 4, 4, 4);
-    mainLayout->setSpacing(4);
+    mainLayout->setContentsMargins(6, 6, 6, 6);
+    mainLayout->setSpacing(6);
 
     // Deck header
     auto* headerLayout = new QHBoxLayout();
     m_trackLabel = new QLabel(QString("Deck %1").arg(m_deckNumber));
-    m_trackLabel->setStyleSheet("font-weight: bold; font-size: 14px;");
-    headerLayout->addWidget(m_trackLabel);
-    headerLayout->addStretch();
+    m_trackLabel->setStyleSheet("font-weight: bold; font-size: 13px;");
+    m_trackLabel->setMinimumWidth(80);
+    headerLayout->addWidget(m_trackLabel, 1);
 
     m_bpmLabel = new QLabel("BPM: --");
-    m_bpmLabel->setStyleSheet("color: #888; font-size: 11px;");
+    m_bpmLabel->setStyleSheet("color: #aaa; font-size: 11px;");
     headerLayout->addWidget(m_bpmLabel);
 
-    m_keyLabel = new QLabel("Key: --");
-    m_keyLabel->setStyleSheet("color: #888; font-size: 11px;");
-    headerLayout->addWidget(m_keyLabel);
-
+    auto* loadBtn = new QPushButton(tr("Load"), this);
+    loadBtn->setFixedHeight(22);
+    connect(loadBtn, &QPushButton::clicked, this, [this]() {
+        QString file = QFileDialog::getOpenFileName(this,
+            tr("Load Track to Deck %1").arg(m_deckNumber),
+            QStandardPaths::writableLocation(QStandardPaths::MusicLocation),
+            tr("Audio Files (*.mp3 *.wav *.flac *.ogg *.opus *.m4a *.aac *.aiff);;All Files (*)"));
+        if (!file.isEmpty()) {
+            emit trackLoadRequested(file);
+        }
+    });
+    headerLayout->addWidget(loadBtn);
     mainLayout->addLayout(headerLayout);
 
     // Waveform
     m_waveform = new WaveformWidget();
-    m_waveform->setMinimumHeight(100);
+    m_waveform->setMinimumHeight(80);
     m_waveform->setFrameStyle(QFrame::Box | QFrame::Sunken);
     m_waveform->setStyleSheet("background: #1a1a1a; border: 1px solid #333;");
+    connect(m_waveform, &WaveformWidget::positionClicked, this, [this](double pos) {
+        if (m_mixxx) m_mixxx->setPosition(m_deckNumber, pos);
+    });
     mainLayout->addWidget(m_waveform, 1);
 
     // Transport controls
@@ -87,13 +112,13 @@ void DeckWidget::setupUi()
 
     m_playButton = new QPushButton();
     m_playButton->setIcon(style()->standardIcon(QStyle::SP_MediaPlay));
-    m_playButton->setFixedSize(40, 40);
+    m_playButton->setFixedSize(36, 32);
     m_playButton->setCheckable(true);
     connect(m_playButton, &QPushButton::clicked, this, &DeckWidget::onPlayClicked);
     transportLayout->addWidget(m_playButton);
 
     m_cueButton = new QPushButton("CUE");
-    m_cueButton->setFixedSize(50, 40);
+    m_cueButton->setFixedSize(44, 32);
     m_cueButton->setCheckable(true);
     m_cueButton->setStyleSheet("QPushButton { background: #2a2a2a; border: 1px solid #444; color: #fff; border-radius: 3px; }"
                                "QPushButton:checked { background: #ffaa00; color: #000; }");
@@ -101,109 +126,106 @@ void DeckWidget::setupUi()
     transportLayout->addWidget(m_cueButton);
 
     m_syncButton = new QPushButton("SYNC");
-    m_syncButton->setFixedSize(50, 40);
+    m_syncButton->setFixedSize(46, 32);
     m_syncButton->setStyleSheet("QPushButton { background: #2a2a2a; border: 1px solid #444; color: #fff; border-radius: 3px; }"
                                 "QPushButton:pressed { background: #0088ff; }");
     connect(m_syncButton, &QPushButton::clicked, this, &DeckWidget::onSyncClicked);
     transportLayout->addWidget(m_syncButton);
 
-    transportLayout->addStretch();
+    auto* loopBtn = new QPushButton("LOOP", this);
+    loopBtn->setFixedSize(46, 32);
+    loopBtn->setCheckable(true);
+    loopBtn->setStyleSheet("QPushButton { background: #2a2a2a; border: 1px solid #444; color: #fff; border-radius: 3px; }"
+                           "QPushButton:checked { background: #00aa88; color: #fff; }");
+    connect(loopBtn, &QPushButton::toggled, this, [this](bool on) {
+        if (!m_mixxx) return;
+        double pos = m_mixxx->position(m_deckNumber);
+        double end = std::min(1.0, pos + 0.04);
+        m_mixxx->setLoop(m_deckNumber, on, pos, end);
+    });
+    transportLayout->addWidget(loopBtn);
 
-    // Hotcues
+    transportLayout->addStretch();
+    mainLayout->addLayout(transportLayout);
+
+    // Hotcues (2 rows of 4)
+    auto* hotcueGrid = new QGridLayout();
+    hotcueGrid->setSpacing(3);
     for (int i = 0; i < 8; ++i) {
         m_hotcueButtons[i] = new QPushButton(QString::number(i + 1));
-        m_hotcueButtons[i]->setFixedSize(32, 32);
+        m_hotcueButtons[i]->setFixedHeight(24);
         m_hotcueButtons[i]->setStyleSheet("QPushButton { background: #2a2a2a; border: 1px solid #444; color: #fff; border-radius: 3px; font-size: 10px; }"
                                           "QPushButton:pressed { background: #ff6600; }");
         int cueNum = i + 1;
-        connect(m_hotcueButtons[i], &QPushButton::clicked, this, [this, cueNum]() {
+        connect(m_hotcueButtons[i], &QPushButton::clicked, this, [this, cueNum, i]() {
             emit hotcueTriggered(cueNum);
+            m_hotcueButtons[i]->setStyleSheet("QPushButton { background: #d95f02; border: 1px solid #ff8800; color: #fff; border-radius: 3px; font-size: 10px; }");
         });
-        transportLayout->addWidget(m_hotcueButtons[i]);
+        hotcueGrid->addWidget(m_hotcueButtons[i], i / 4, i % 4);
     }
+    mainLayout->addLayout(hotcueGrid);
 
-    mainLayout->addLayout(transportLayout);
+    // Side-by-side Mixer Strips: Pitch | Vol | HI | MID | LOW
+    auto* stripsLayout = new QHBoxLayout();
+    stripsLayout->setSpacing(6);
 
-    // Pitch fader
-    auto* pitchLayout = new QHBoxLayout();
-    m_pitchLabel = new QLabel("+0.00%");
-    m_pitchLabel->setFixedWidth(60);
-    m_pitchLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    pitchLayout->addWidget(m_pitchLabel);
-
-    m_pitchSlider = new QSlider(Qt::Vertical);
-    m_pitchSlider->setRange(-100, 100); // -100% to +100% -> 0.5x to 2.0x
-    m_pitchSlider->setValue(0);
-    m_pitchSlider->setInvertedAppearance(true);
-    m_pitchSlider->setFixedHeight(120);
-    m_pitchSlider->setTickPosition(QSlider::TicksBothSides);
-    m_pitchSlider->setTickInterval(25);
-    connect(m_pitchSlider, &QSlider::valueChanged, this, &DeckWidget::onPitchChanged);
-    pitchLayout->addWidget(m_pitchSlider);
-    mainLayout->addLayout(pitchLayout);
-
-    // Volume fader
-    auto* volLayout = new QHBoxLayout();
-    QLabel* volLabel = new QLabel("VOL");
-    volLabel->setFixedWidth(30);
-    volLayout->addWidget(volLabel);
-
-    m_volumeSlider = new QSlider(Qt::Vertical);
-    m_volumeSlider->setRange(0, 100);
-    m_volumeSlider->setValue(80);
-    m_volumeSlider->setInvertedAppearance(true);
-    m_volumeSlider->setFixedHeight(120);
-    connect(m_volumeSlider, &QSlider::valueChanged, this, &DeckWidget::onVolumeChanged);
-    volLayout->addWidget(m_volumeSlider);
-    mainLayout->addLayout(volLayout);
-
-    // EQ section
-    auto* eqLayout = new QHBoxLayout();
-    eqLayout->setSpacing(8);
-
-    auto createEqSlider = [this, &eqLayout](const char* label, QSlider*& slider) {
-        auto* vLayout = new QVBoxLayout();
-        QLabel* lbl = new QLabel(label);
+    auto addVSlider = [&stripsLayout](const QString& title, QSlider*& slider, int min, int max, int val, QLabel** valLbl = nullptr) {
+        auto* col = new QVBoxLayout();
+        col->setSpacing(2);
+        auto* lbl = new QLabel(title);
         lbl->setAlignment(Qt::AlignHCenter);
-        lbl->setStyleSheet("font-size: 10px; color: #888;");
-        vLayout->addWidget(lbl);
+        lbl->setStyleSheet("font-size: 10px; color: #aaa;");
+        col->addWidget(lbl);
 
         slider = new QSlider(Qt::Vertical);
-        slider->setRange(0, 200); // 0.0 to 2.0
-        slider->setValue(100);    // 1.0 (flat)
+        slider->setRange(min, max);
+        slider->setValue(val);
         slider->setInvertedAppearance(true);
-        slider->setFixedHeight(80);
-        slider->setTickPosition(QSlider::TicksBothSides);
-        slider->setTickInterval(50);
-        connect(slider, &QSlider::valueChanged, this, &DeckWidget::onEqChanged);
-        vLayout->addWidget(slider);
-        eqLayout->addLayout(vLayout);
+        slider->setFixedHeight(95);
+        col->addWidget(slider, 0, Qt::AlignHCenter);
+
+        if (valLbl) {
+            *valLbl = new QLabel("0%");
+            (*valLbl)->setAlignment(Qt::AlignHCenter);
+            (*valLbl)->setStyleSheet("font-size: 9px; color: #888;");
+            col->addWidget(*valLbl);
+        }
+        stripsLayout->addLayout(col);
     };
 
-    createEqSlider("HI", m_eqHigh);
-    createEqSlider("MID", m_eqMid);
-    createEqSlider("LOW", m_eqLow);
+    addVSlider("PITCH", m_pitchSlider, -50, 50, 0, &m_pitchLabel);
+    connect(m_pitchSlider, &QSlider::valueChanged, this, &DeckWidget::onPitchChanged);
 
-    mainLayout->addLayout(eqLayout);
+    addVSlider("VOL", m_volumeSlider, 0, 100, 80);
+    connect(m_volumeSlider, &QSlider::valueChanged, this, &DeckWidget::onVolumeChanged);
+
+    addVSlider("HI", m_eqHigh, 0, 200, 100);
+    connect(m_eqHigh, &QSlider::valueChanged, this, &DeckWidget::onEqChanged);
+
+    addVSlider("MID", m_eqMid, 0, 200, 100);
+    connect(m_eqMid, &QSlider::valueChanged, this, &DeckWidget::onEqChanged);
+
+    addVSlider("LOW", m_eqLow, 0, 200, 100);
+    connect(m_eqLow, &QSlider::valueChanged, this, &DeckWidget::onEqChanged);
+
+    mainLayout->addLayout(stripsLayout);
 
     // Filter
     auto* filterLayout = new QHBoxLayout();
-    m_filterLabel = new QLabel("FILTER: OFF");
-    m_filterLabel->setAlignment(Qt::AlignHCenter);
-    m_filterLabel->setStyleSheet("font-size: 10px; color: #888;");
+    m_filterLabel = new QLabel("FILTER");
+    m_filterLabel->setStyleSheet("font-size: 10px; color: #aaa;");
     filterLayout->addWidget(m_filterLabel);
 
     m_filterFreq = new QSlider(Qt::Horizontal);
     m_filterFreq->setRange(20, 20000);
-    m_filterFreq->setValue(1000);
-    m_filterFreq->setStyleSheet("QSlider::handle { background: #ff6600; }");
+    m_filterFreq->setValue(20000);
     connect(m_filterFreq, &QSlider::valueChanged, this, &DeckWidget::onFilterChanged);
-    filterLayout->addWidget(m_filterFreq);
+    filterLayout->addWidget(m_filterFreq, 1);
 
     m_filterRes = new QSlider(Qt::Horizontal);
     m_filterRes->setRange(0, 100);
     m_filterRes->setValue(0);
-    m_filterRes->setMaximumWidth(80);
+    m_filterRes->setMaximumWidth(60);
     connect(m_filterRes, &QSlider::valueChanged, this, &DeckWidget::onFilterChanged);
     filterLayout->addWidget(m_filterRes);
 
@@ -222,15 +244,13 @@ void DeckWidget::updatePlayButton()
 
 void DeckWidget::onPlayClicked()
 {
-    bool play = m_playButton->isChecked();
-    emit playRequested(play);
+    emit playRequested(m_playButton->isChecked());
 }
 
 void DeckWidget::onCueClicked()
 {
-    bool cue = m_cueButton->isChecked();
-    m_cue = cue;
-    emit cueRequested(cue);
+    m_cue = m_cueButton->isChecked();
+    emit cueRequested(m_cue);
 }
 
 void DeckWidget::onSyncClicked()
@@ -250,9 +270,10 @@ void DeckWidget::onVolumeChanged(int value)
 
 void DeckWidget::onPitchChanged(int value)
 {
-    // Convert -100..100 to 0.5x..2.0x
     double pitch = 1.0 + (value / 100.0);
-    m_pitchLabel->setText(QString("%1%2%").arg(value >= 0 ? "+" : "").arg(value));
+    if (m_pitchLabel) {
+        m_pitchLabel->setText(QString("%1%2%").arg(value >= 0 ? "+" : "").arg(value));
+    }
     emit pitchChanged(pitch);
 }
 
@@ -266,8 +287,10 @@ void DeckWidget::onEqChanged()
 
 void DeckWidget::onFilterChanged(int)
 {
-    float freq = m_filterFreq->value();
+    float freq = static_cast<float>(m_filterFreq->value());
     float res = m_filterRes->value() / 100.0f;
-    m_filterLabel->setText(QString("FILTER: %1Hz Q%2").arg(freq).arg(res, 0, 'f', 1));
+    m_filterLabel->setText(freq >= 19500.0f && res <= 0.05f
+                               ? tr("FILTER: OFF")
+                               : QString("FLT %1Hz").arg(static_cast<int>(freq)));
     emit filterChanged(freq, res);
 }
