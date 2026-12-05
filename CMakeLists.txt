@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(SoundcoreEngine VERSION 1.0.3 LANGUAGES CXX)
+project(SoundcoreEngine VERSION 1.0.4 LANGUAGES CXX)
 
 # C++20 required (Mixxx 2.5+ requirement)
 set(CMAKE_CXX_STANDARD 20)

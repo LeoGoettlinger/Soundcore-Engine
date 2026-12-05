@@ -180,11 +180,26 @@ bool Mixcast4Manager::loadPreset(const QString& name)
         QString prefix = QString("ch%1_").arg(ch);
         setChannelStrip(ch, "gain", preset.value(prefix + "gain", 1.0f));
         setChannelStrip(ch, "mute", preset.value(prefix + "mute", false));
-        setChannelStrip(ch, "eqHigh", preset.value(prefix + "eqHigh", 0.0f));
-        setChannelStrip(ch, "eqMid", preset.value(prefix + "eqMid", 0.0f));
-        setChannelStrip(ch, "eqLow", preset.value(prefix + "eqLow", 0.0f));
+        setChannelStrip(ch, "eqHigh", preset.value(prefix + "eqHigh", 1.0f));
+        setChannelStrip(ch, "eqMid", preset.value(prefix + "eqMid", 1.0f));
+        setChannelStrip(ch, "eqLow", preset.value(prefix + "eqLow", 1.0f));
         setChannelStrip(ch, "pan", preset.value(prefix + "pan", 0.0f));
     }
+
+    if (m_hid && m_hid->isOpen()) {
+        m_hid->setMasterGain(preset.value("masterGain", 1.0f).toFloat());
+        m_hid->setMasterMute(preset.value("masterMute", false).toBool());
+        m_hid->setMonitorLevel(preset.value("monitorLevel", 1.0f).toFloat());
+        m_hid->setMonitorMute(preset.value("monitorMute", false).toBool());
+        m_hid->setMonitorMono(preset.value("monitorMono", false).toBool());
+        m_hid->setMonitorDim(preset.value("monitorDim", false).toBool());
+    }
+    emit globalChanged("masterGain", preset.value("masterGain", 1.0f));
+    emit globalChanged("masterMute", preset.value("masterMute", false));
+    emit globalChanged("monitorLevel", preset.value("monitorLevel", 1.0f));
+    emit globalChanged("monitorMute", preset.value("monitorMute", false));
+    emit globalChanged("monitorMono", preset.value("monitorMono", false));
+    emit globalChanged("monitorDim", preset.value("monitorDim", false));
     return true;
 }
 

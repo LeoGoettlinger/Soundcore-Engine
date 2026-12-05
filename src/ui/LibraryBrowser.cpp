@@ -5,6 +5,7 @@
 #include <QDebug>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QHash>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QMenu>
@@ -123,7 +124,8 @@ void LibraryBrowser::populateCrates()
     m_crateModel->setHorizontalHeaderLabels({tr("Library")});
     auto* root = m_crateModel->invisibleRootItem();
 
-    QStringList categories = {tr("All Tracks"), tr("Recordings")};
+    QStringList categories = m_mixxx ? m_mixxx->getCrates()
+                                     : QStringList{tr("All Tracks"), tr("Recently Added"), tr("Recordings")};
     for (const QString& cat : categories) {
         auto* item = new QStandardItem(cat);
         item->setEditable(false);
@@ -149,11 +151,16 @@ void LibraryBrowser::populateTracks(const QString& crateName)
 
     if (!m_mixxx) return;
     const auto tracks = m_mixxx->libraryTracks();
+    QHash<QString, MixxxIntegration::LibraryTrack> byPath;
     for (const auto& t : tracks) {
-        if (crateName == tr("Recordings") && !t.filePath.contains("mix", Qt::CaseInsensitive) &&
-            !t.filePath.contains("rec", Qt::CaseInsensitive)) {
-            continue;
-        }
+        byPath.insert(t.filePath, t);
+    }
+
+    const QStringList orderedPaths = m_mixxx->getPlaylistTracks(crateName);
+    for (const QString& path : orderedPaths) {
+        auto it = byPath.constFind(path);
+        if (it == byPath.constEnd()) continue;
+        const auto& t = it.value();
         int sec = static_cast<int>(t.durationSeconds);
         QString dur = QString("%1:%2").arg(sec / 60).arg(sec % 60, 2, 10, QChar('0'));
 

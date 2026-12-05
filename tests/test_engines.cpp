@@ -6,8 +6,10 @@
 #include "core/audio/AudioDecoder.h"
 #include "core/audio/AudioEncoder.h"
 #include "core/audio/RingBuffer.h"
+#include "core/audio/SampleRateConverter.h"
 #include "core/settings/SettingsManager.h"
 #include "dj/MixxxIntegration.h"
+#include "hardware/mixcast4/Mixcast4Manager.h"
 #include "hardware/mixcast4/Mixcast4Protocol.h"
 #include "recording/AudacityIntegration.h"
 #include "streaming/spotify/SpotifyManager.h"
@@ -117,6 +119,14 @@ void SoundcoreTests::testMixxxDjEngine()
     QVERIFY(QFileInfo::exists(mixOut));
     auto recDec = AudioDecoder::decodeFile(mixOut, 48000, 2);
     QVERIFY(recDec.valid);
+
+    dj.scanLibrary({dir.path()});
+    QCOMPARE(dj.libraryTracks().size(), 2);
+    QVERIFY(dj.getCrates().contains("Recordings"));
+    QStringList recs = dj.getPlaylistTracks("Recordings");
+    QCOMPARE(recs.size(), 1);
+    QVERIFY(recs[0].endsWith("mix_rec.wav"));
+    QCOMPARE(dj.getPlaylistTracks("Recently Added").size(), 2);
 
     dj.shutdown();
 }
@@ -229,6 +239,13 @@ void SoundcoreTests::testRingBufferLockFree()
     QCOMPARE(rb.read(out.data(), 256, 2, 2), 256);
     QCOMPARE(rb.availableRead(), 0);
     QVERIFY(std::abs(out[0] - 0.25f) < 1e-5f);
+
+    SampleRateConverter src(44100.0, 48000.0, 2);
+    auto sine44 = makeSineStereo(44100, 0.1, 440.0, 0.5f);
+    std::vector<float> resampled(6000 * 2, 0.0f);
+    int outFrames = src.process(sine44.data(), static_cast<int>(sine44.size() / 2), resampled.data(), 6000);
+    int flushed = src.flush(resampled.data() + outFrames * 2, 6000 - outFrames);
+    QVERIFY(outFrames + flushed > 4500);
 }
 
 void SoundcoreTests::testMixcastProtocolAndSettings()
@@ -262,6 +279,11 @@ void SoundcoreTests::testMixcastProtocolAndSettings()
     sm.setSpotifyClientId("test_client_123");
     QCOMPARE(sm.spotifyClientId(), QString("test_client_123"));
     sm.setSpotifyClientId("");
+
+    auto& mc = Mixcast4Manager::instance();
+    QVERIFY(mc.savePreset("ci_test_preset"));
+    QVERIFY(mc.availablePresets().contains("ci_test_preset"));
+    QVERIFY(mc.loadPreset("ci_test_preset"));
 }
 
 QTEST_MAIN(SoundcoreTests)

@@ -37,6 +37,18 @@ void DeckWidget::setTrackInfo(const QString& path)
     }
     m_durationSeconds = m_mixxx ? m_mixxx->trackDuration(m_deckNumber) : 0.0;
     setPosition(0.0);
+    if (m_loopButton) {
+        m_loopButton->blockSignals(true);
+        m_loopButton->setChecked(false);
+        m_loopButton->blockSignals(false);
+    }
+    for (int i = 0; i < 8; ++i) {
+        if (m_hotcueButtons[i]) {
+            m_hotcueButtons[i]->setStyleSheet(
+                "QPushButton { background: #2a2a2a; border: 1px solid #444; color: #fff; border-radius: 3px; font-size: 10px; }"
+                "QPushButton:pressed { background: #ff6600; }");
+        }
+    }
 }
 
 void DeckWidget::setWaveformPeaks(const QVector<float>& peaks)
@@ -147,18 +159,18 @@ void DeckWidget::setupUi()
     connect(m_syncButton, &QPushButton::clicked, this, &DeckWidget::onSyncClicked);
     transportLayout->addWidget(m_syncButton);
 
-    auto* loopBtn = new QPushButton("LOOP", this);
-    loopBtn->setFixedSize(46, 32);
-    loopBtn->setCheckable(true);
-    loopBtn->setStyleSheet("QPushButton { background: #2a2a2a; border: 1px solid #444; color: #fff; border-radius: 3px; }"
-                           "QPushButton:checked { background: #00aa88; color: #fff; }");
-    connect(loopBtn, &QPushButton::toggled, this, [this](bool on) {
+    m_loopButton = new QPushButton("LOOP", this);
+    m_loopButton->setFixedSize(46, 32);
+    m_loopButton->setCheckable(true);
+    m_loopButton->setStyleSheet("QPushButton { background: #2a2a2a; border: 1px solid #444; color: #fff; border-radius: 3px; }"
+                                "QPushButton:checked { background: #00aa88; color: #fff; }");
+    connect(m_loopButton, &QPushButton::toggled, this, [this](bool on) {
         if (!m_mixxx) return;
         double pos = m_mixxx->position(m_deckNumber);
         double end = std::min(1.0, pos + 0.04);
         m_mixxx->setLoop(m_deckNumber, on, pos, end);
     });
-    transportLayout->addWidget(loopBtn);
+    transportLayout->addWidget(m_loopButton);
 
     transportLayout->addStretch();
     mainLayout->addLayout(transportLayout);
@@ -195,7 +207,6 @@ void DeckWidget::setupUi()
         slider = new QSlider(Qt::Vertical);
         slider->setRange(min, max);
         slider->setValue(val);
-        slider->setInvertedAppearance(true);
         slider->setFixedHeight(95);
         col->addWidget(slider, 0, Qt::AlignHCenter);
 
