@@ -26,10 +26,7 @@ WORKDIR /build
 # Copy source
 COPY . .
 
-# Initialize submodules
-RUN git submodule update --init --recursive --depth 1
-
-# Build
+# Build (third_party submodules are reference-only and not required to build)
 RUN ./build.sh
 
 # Runtime stage
@@ -59,6 +56,7 @@ RUN apt-get update && apt-get install -y \
     libxcb-xinerama0 \
     libxcb-xkb1 \
     libxkbcommon-x11-0 \
+    usbutils \
     && rm -rf /var/lib/apt/lists/*
 
 # Create non-root user
