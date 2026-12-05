@@ -2,65 +2,59 @@
 
 **Professional DJ + Recording Hybrid Application**
 
-A unified application combining the power of **Mixxx** (DJ performance) and **Audacity** (multi-track recording) with full **Mixcast 4** hardware integration and **Spotify/Tidal** streaming support.
+A unified Linux desktop application combining a **4-deck DJ mixing engine** and **multi-track recording/editing workstation** with **TASCAM Mixcast 4** USB HID hardware integration and **Spotify / Tidal** streaming support.
 
 ## Features
 
-### 🎧 DJ Mode (Mixxx-powered)
-- 4-deck mixing with waveforms, BPM/key detection, sync
-- Effects chains, hotcues, loops, sampler decks
-- Vinyl control (timecode) support
-- Controller mappings for 129+ MIDI/HID controllers
-- Broadcasting to Icecast/Shoutcast
-- Library management with smart crates
+### DJ Mode
+- 4-deck mixing with FFmpeg multi-format decoding, waveform rendering, BPM estimation, tempo/pitch control, and sync
+- Per-deck 3-band EQ (Low / Mid / High), filter, gain, 8 hotcues, loops, and crossfader assignment
+- 3 FX slots + Master FX bus with per-slot bypass toggles, effect selection, and parameter sliders (`Mix`, `Depth`, `Rate`, `Feedback`)
+- Master mix recording to WAV/FLAC/MP3/OGG/M4A/AIFF
+- Local music library scanner and crate/browser integration
 
-### 🎙 Recording Mode (Audacity-powered)
-- 14-track simultaneous recording (Mixcast 4 channels)
-- Multi-track editing, cutting, pasting, effects
-- VST3/LADSPA/LV2 plugin support
-- Export to WAV, FLAC, MP3, OGG, M4A
-- Punch-in/out, loop recording, overdub
-- Project format: AUP3 (SQLite-based)
+### Recording Mode
+- Multi-track recording and playback powered by PortAudio + lock-free ring buffers
+- Non-destructive multi-track editing (cut, copy, paste, split, undo/redo)
+- Per-track FX rack with dynamic per-effect parameter controls (`Amplify`, `Normalize`, `Fade In`, `Fade Out`, `EQ`, `Compressor`, `Reverb`, `Delay`, `Noise Reduction`)
+- Multi-format import & export via FFmpeg (`WAV`, `FLAC`, `MP3`, `OGG`, `M4A`, `AIFF`)
+- Native SQLite-backed `.aup3` project save/load
 
-### 🎚 Mixcast 4 Hardware Integration
-- Full USB HID control (faders, mutes, EQ, compressor, routing)
-- Soundpad triggering and level control
-- Headphone mix management
-- Monitor section control (mono, dim, mute)
-- Routing matrix (13 sources × 14 destinations)
-- Preset save/load
+### Mixcast 4 Hardware Integration
+- USB HID polling and command control via `hidapi` / `libusb`
+- Channel Mic Gain/Mute, 3-band EQ, Pan, HPF/Compressor/Gate protocol support
+- Master Gain/Mute, Monitor Level/Mute/Mono/Dim, and Soundpads 1–4 triggers
+- JSON preset save/load and Linux udev rules (`packaging/linux/60-soundcore-mixcast4.rules`)
 
-### 🎵 Streaming Integration
-- **Spotify**: OAuth2 authentication, search, playback via Web API
-- **Tidal**: OAuth2 authentication, search, high-quality audio
-- Unified browser in both modes
-- Offline caching of metadata
+### Streaming Integration
+- **Spotify**: OAuth2 PKCE / client credentials auth, catalog search, track/album/playlist lookup, cover art & preview/stream playback
+- **Tidal**: OAuth2 PKCE / client auth, catalog search, track metadata & stream playback
+- Unified `StreamingBrowser` available across DJ and Recording workflows
 
-### 🔧 Technical
-- **Plugin Architecture**: Shared audio engine, separate mode modules
-- **Qt6/QML**: Modern, hardware-accelerated UI
-- **PortAudio/JACK**: Low-latency cross-platform audio
-- **GPLv3**: Fully open source
+### Technical
+- **Qt 6 Widgets** native desktop UI with dark QSS theme (`resources/themes/dark.qss`)
+- **Real-time Audio Engine** using PortAudio duplex/output fallback, lock-free `RingBuffer`, `libsoxr` resampling, and `FFmpeg` codecs
+- **Settings Persistence** via INI configuration (`~/.config/SoundcoreEngine/settings.ini`)
+- **GPLv3** open-source license
 
 ## Requirements
 
 ### Build Dependencies
 - CMake 3.22+
-- C++20 compiler (GCC 11+, Clang 13+, MSVC 19.30+)
-- Qt 6.5+ (Core, Widgets, QML, Quick, Network, Multimedia, Sql, Concurrent)
-- PortAudio 19+
-- libusb-1.0
-- hidapi
-- FFmpeg (libavformat, libavcodec, libavutil, libswresample)
-- SQLite3
-- libsoxr
-- JACK (optional, for low-latency)
-- Vamp SDK (optional, for audio analysis)
+- C++20 compiler (GCC 11+, Clang 13+)
+- Qt 6.4+ (`Core`, `Widgets`, `Network`, `Multimedia`, `Sql`, `Concurrent`, optional `Test`)
+- PortAudio (`portaudio-2.0`)
+- `libusb-1.0`
+- `hidapi` (`hidapi-hidraw` or `hidapi-libusb`)
+- FFmpeg (`libavformat`, `libavcodec`, `libavutil`, `libswresample`)
+- SQLite3 (`sqlite3`)
+- `libsoxr` (`soxr`)
+- JACK (`jack`, optional)
+- Vamp SDK (`vamp-sdk`, optional)
 
 ### Runtime
-- Mixcast 4 hardware (optional, works with any USB audio interface)
-- Spotify Developer Account (for streaming)
-- Tidal Developer Account (for streaming)
+- TASCAM Mixcast 4 hardware (optional — works standalone with standard audio devices)
+- Spotify / Tidal Developer credentials (optional, configured in **Settings → Streaming**)
 
 ## Building
 
@@ -69,13 +63,25 @@ A unified application combining the power of **Mixxx** (DJ performance) and **Au
 ./build.sh
 ```
 
-### Manual Build
+### Manual Build & Unit Tests
 ```bash
-mkdir build && cd build
-cmake .. -DCMAKE_BUILD_TYPE=Release -G Ninja
-ninja
-sudo ninja install
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel "$(nproc)"
+ctest --test-dir build --output-on-failure
+./build/SoundcoreEngine
 ```
+
+### Packaging (.deb & Flatpak)
+```bash
+# Debian package (.deb) via CPack
+cmake --build build --target package
+# or: cd build && cpack -G DEB
+
+# Flatpak bundle
+flatpak-builder --force-clean build-flatpak packaging/flatpak/io.github.leogoettlinger.SoundcoreEngine.yml
+```
+
+Pre-built `.deb` and `.flatpak` packages are also published on [GitHub Releases](https://github.com/LeoGoettlinger/Soundcore-Engine/releases).
 
 ### Docker Build
 ```bash
@@ -91,54 +97,42 @@ docker run --rm -it \
 ## Project Structure
 
 ```
-soundcore-engine/
-├── CMakeLists.txt              # Root build config
-├── build.sh                    # Build script
-├── third_party/                # Git submodules
-│   ├── mixxx/                  # Mixxx DJ software
-│   ├── audacity/               # Audacity audio editor
-│   └── rodey/                  # RODECaster HID protocol reference
+Soundcore-Engine/
+├── CMakeLists.txt              # Root CMake, CPack (.deb), and SoundcoreTests config
+├── build.sh                    # Convenience build script
+├── Dockerfile                  # Ubuntu 24.04 container build
+├── packaging/
+│   ├── flatpak/                # Flatpak manifest (KDE 6.7 SDK)
+│   └── linux/                  # .desktop, AppStream metainfo, Mixcast 4 udev rules
 ├── src/
-│   ├── core/                   # Shared audio engine, settings
-│   ├── dj/                     # Mixxx integration layer
-│   ├── recording/              # Audacity integration layer
+│   ├── core/                   # AudioEngine, AudioDecoder/Encoder, RingBuffer, SettingsManager
+│   ├── dj/                     # MixxxIntegration (4-deck DSP, FX, hotcues, loops, library)
+│   ├── recording/              # AudacityIntegration (tracks, edits, FX, .aup3 SQLite)
 │   ├── hardware/
-│   │   ├── mixcast4/           # Mixcast 4 HID driver
-│   │   └── usb_audio/          # Generic USB audio management
+│   │   ├── mixcast4/           # Mixcast 4 USB HID driver, protocol codec, presets
+│   │   └── usb_audio/          # USB audio device & libsoxr sample rate helpers
 │   ├── streaming/
-│   │   ├── spotify/            # Spotify Web API integration
-│   │   └── tidal/              # Tidal API integration
-│   └── ui/                     # Qt/QML UI components
+│   │   ├── spotify/            # Spotify OAuth2 & Web API integration
+│   │   └── tidal/              # Tidal OAuth2 & API integration
+│   └── ui/                     # Qt 6 Widgets UI (MainWindow, DJ/Record modes, Mixcast, Settings)
 ├── resources/
-│   ├── qml/                    # QML UI components
-│   ├── icons/                  # SVG icons
-│   └── themes/                 # QSS stylesheets
-└── tests/                      # Unit tests
+│   ├── icons/                  # Application & UI SVG/PNG icons
+│   └── themes/                 # Dark QSS theme
+├── tests/
+│   └── test_engines.cpp        # Qt6::Test unit suite (SoundcoreTests)
+└── third_party/                # Upstream Mixxx / Audacity reference sources
 ```
 
 ## Configuration
 
 Settings are stored in:
 - Linux: `~/.config/SoundcoreEngine/settings.ini`
-- macOS: `~/Library/Preferences/com.soundcore.engine.plist`
-- Windows: `%APPDATA%\SoundcoreEngine\settings.ini`
 
-### Audio Settings
-- Backend: PortAudio / JACK / PipeWire
-- Sample Rate: 44.1kHz - 192kHz
-- Buffer Size: 64 - 2048 frames
-- Input/Output Device Selection
-
-### Mixcast 4 Settings
-- Auto-connect on startup
-- Channel routing presets
-- Soundpad assignments
-- Monitor mix configuration
-
-### Streaming
-- Spotify Client ID/Secret
-- Tidal Client ID/Secret
-- Audio quality preferences
+Configurable sections in **Settings**:
+- **Audio**: Sample rate, buffer size, input/output devices
+- **Mixcast 4**: Auto-connect, USB polling, preset storage
+- **Streaming**: Spotify & Tidal Client ID / Secret and audio quality
+- **Paths & UI**: Default library / recording directories and theme (`dark`)
 
 ## Mixcast 4 Channel Mapping
 
@@ -150,34 +144,6 @@ Settings are stored in:
 | 8-11 | Soundpad 1-4 | Sampler Decks | Track 8-11 |
 | 12 | Line In (TRRS) | Deck 4 Input | Track 12 |
 | 13-14 | Mix-Minus L/R | Broadcast Out | Track 13-14 |
-
-## Development
-
-### Adding Controller Mappings
-Create JavaScript mapping in `resources/controllers/`:
-```javascript
-// resources/controllers/mixcast4.js
-function init() { /* ... */ }
-function shutdown() { /* ... */ }
-```
-
-### Adding Effects
-Effects can be added as:
-1. **Native** (C++ in `src/dj/` or `src/recording/`)
-2. **LADSPA/LV2** (shared libraries)
-3. **VST3** (via Carla bridge in Recording mode)
-
-### Building for Distribution
-```bash
-# AppImage (Linux)
-./build.sh -DBUILD_APPIMAGE=ON
-
-# DMG (macOS)
-./build.sh -DBUILD_DMG=ON
-
-# NSIS Installer (Windows)
-./build.sh -DBUILD_NSIS=ON
-```
 
 ## License
 
@@ -195,21 +161,18 @@ Third-party licenses:
 1. Fork the repository
 2. Create a feature branch
 3. Make your changes
-4. Run tests: `ctest --output-on-failure`
+4. Run unit tests: `ctest --test-dir build --output-on-failure`
 5. Submit a Pull Request
 
 ## Support
 
-- Documentation: https://soundcore-engine.github.io/docs
-- Issues: https://github.com/soundcore-engine/issues
-- Discussions: https://github.com/soundcore-engine/discussions
-- Discord: https://discord.gg/soundcore-engine
+- Repository & Issues: https://github.com/LeoGoettlinger/Soundcore-Engine/issues
+- Releases: https://github.com/LeoGoettlinger/Soundcore-Engine/releases
 
 ## Acknowledgments
 
-- **Mixxx Team** - Amazing open-source DJ software
-- **Audacity Team** - Legendary audio editor
-- **Sean Heiney** - rodey HID protocol reverse engineering
+- **Mixxx Team** - Open-source DJ software reference
+- **Audacity Team** - Open-source audio editor reference
+- **Sean Heiney** - HID protocol reverse-engineering inspiration
 - **TASCAM** - Mixcast 4 hardware
-- **Qt Company** - Qt framework
-- **All Contributors** - Making this possible
+- **Qt Project** - Qt 6 framework
