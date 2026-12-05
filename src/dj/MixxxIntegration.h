@@ -3,33 +3,42 @@
 #include <QObject>
 #include <QMap>
 #include <QString>
+#include <QStringList>
 #include <QVector>
 #include <memory>
-
-// Forward declarations for Mixxx types
-namespace Mixxx {
-    class Application;
-    class ControllerManager;
-    class EffectEngine;
-    class Library;
-    class PlaylistManager;
-    class DeckController;
-    class SamplerDeck;
-}
 
 class MixxxIntegration : public QObject
 {
     Q_OBJECT
 public:
+    struct LibraryTrack {
+        QString filePath;
+        QString title;
+        QString artist;
+        QString album;
+        double durationSeconds = 0.0;
+        double bpm = 120.0;
+        QString key;
+    };
+
     explicit MixxxIntegration(QObject* parent = nullptr);
-    ~MixxxIntegration();
+    ~MixxxIntegration() override;
 
     bool initialize();
     void shutdown();
 
-    // Deck control
+    // Deck control (decks 1..4)
     int deckCount() const;
     bool loadTrack(int deck, const QString& filePath);
+    bool isDeckLoaded(int deck) const;
+    bool isPlaying(int deck) const;
+    QString trackPath(int deck) const;
+    QString trackTitle(int deck) const;
+    QString trackArtist(int deck) const;
+    double trackDuration(int deck) const;
+    double estimatedBpm(int deck) const;
+    QVector<float> waveformPeaks(int deck, int numPeaks = 600) const;
+
     void play(int deck);
     void pause(int deck);
     void stop(int deck);
@@ -42,7 +51,11 @@ public:
     void setEq(int deck, float high, float mid, float low);
     void setFilter(int deck, float frequency, float resonance);
     void triggerHotcue(int deck, int hotcue);
+    void setHotcue(int deck, int hotcue, double position);
+    void clearHotcue(int deck, int hotcue);
+    double hotcuePosition(int deck, int hotcue) const;
     void setLoop(int deck, bool enabled, double start, double end);
+    void syncDeck(int deck);
 
     // Crossfader
     void setCrossfader(float value); // -1.0 (left) to 1.0 (right)
@@ -55,8 +68,12 @@ public:
     // Master output
     void setMasterVolume(float volume);
     float masterVolume() const;
+    float masterLevelLeft() const;
+    float masterLevelRight() const;
 
     // Library
+    void scanLibrary(const QStringList& directories);
+    QVector<LibraryTrack> libraryTracks() const;
     QStringList searchLibrary(const QString& query);
     QStringList getCrates();
     QStringList getPlaylistTracks(const QString& playlistName);
@@ -64,9 +81,10 @@ public:
     // Effects
     QStringList availableEffects() const;
     bool enableEffect(int deck, int effectSlot, const QString& effectName);
+    void setEffectBypass(int deck, int effectSlot, bool bypass);
     void setEffectParameter(int deck, int effectSlot, const QString& param, float value);
 
-    // Recording (Mixxx built-in)
+    // Recording (Mixxx master recording via FFmpeg)
     bool startRecording(const QString& filePath);
     void stopRecording();
     bool isRecording() const;
@@ -77,8 +95,11 @@ public:
     bool isBroadcasting() const;
 
     // Controller mapping
-    bool loadControllerMapping(const QString& mappingName); // e.g., "Mixcast4"
+    bool loadControllerMapping(const QString& mappingName);
     QStringList availableMappings() const;
+
+    // Direct DSP render (also called by AudioEngine callback; public for unit testing)
+    void renderFrames(float* output, int frames, int outChannels, double sampleRate);
 
 signals:
     void deckLoaded(int deck, const QString& trackPath);
@@ -90,6 +111,8 @@ signals:
     void crossfaderChanged(float value);
     void cueChanged(int deck, bool enabled);
     void masterVolumeChanged(float volume);
+    void masterLevelsChanged(float left, float right);
+    void libraryUpdated();
     void recordingStarted(const QString& filePath);
     void recordingStopped();
     void broadcastStarted();

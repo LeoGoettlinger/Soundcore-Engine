@@ -3,6 +3,7 @@
 #include <QObject>
 #include <QByteArray>
 #include <QMap>
+#include <QVariant>
 
 class Mixcast4Protocol : public QObject
 {

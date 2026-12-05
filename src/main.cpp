@@ -1,6 +1,4 @@
 #include <QApplication>
-#include <QQmlApplicationEngine>
-#include <QQmlContext>
 #include <QIcon>
 #include <QDir>
 #include <QStandardPaths>
@@ -15,11 +13,13 @@
 
 int main(int argc, char *argv[])
 {
+#if QT_VERSION < QT_VERSION_CHECK(6, 0, 0)
     QApplication::setAttribute(Qt::AA_EnableHighDpiScaling);
     QApplication::setAttribute(Qt::AA_UseHighDpiPixmaps);
+#endif
     QApplication::setOrganizationName("SoundcoreEngine");
     QApplication::setApplicationName("Soundcore Engine");
-    QApplication::setApplicationVersion("1.0.0");
+    QApplication::setApplicationVersion("1.0.3");
 
     QApplication app(argc, argv);
     app.setWindowIcon(QIcon(":/icons/app-icon.png"));
@@ -30,8 +30,7 @@ int main(int argc, char *argv[])
     // Initialize shared audio engine
     AudioEngine& audioEngine = AudioEngine::instance();
     if (!audioEngine.initialize()) {
-        qCritical() << "Failed to initialize audio engine";
-        return -1;
+        qWarning() << "Failed to initialize audio engine - continuing without audio backend";
     }
 
     // Initialize Mixcast 4 hardware manager
@@ -42,12 +41,14 @@ int main(int argc, char *argv[])
     SpotifyManager::instance().initialize();
     TidalManager::instance().initialize();
 
-    // Create main window (QML-based)
+    // Create main window
     MainWindow mainWindow;
     mainWindow.show();
 
     // Connect cleanup
     QObject::connect(&app, &QApplication::aboutToQuit, [&]() {
+        SpotifyManager::instance().shutdown();
+        TidalManager::instance().shutdown();
         mixcastManager.shutdown();
         audioEngine.shutdown();
         SettingsManager::instance().save();

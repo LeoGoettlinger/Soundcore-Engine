@@ -1,32 +1,22 @@
 #include "DjModeWidget.h"
-#include "MixxxIntegration.h"
-#include "WaveformWidget.h"
-#include "LibraryBrowser.h"
-#include "EffectsPanel.h"
 #include "DeckWidget.h"
+#include "EffectsPanel.h"
+#include "LibraryBrowser.h"
+#include "MixxxIntegration.h"
+#include "StreamingBrowser.h"
+#include "WaveformWidget.h"
 #include "core/audio/AudioEngine.h"
-#include <QVBoxLayout>
+#include <QFileDialog>
 #include <QHBoxLayout>
-#include <QSplitter>
-#include <QTableView>
-#include <QTreeView>
-#include <QStandardItemModel>
+#include <QLabel>
+#include <QMessageBox>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QSlider>
-#include <QLabel>
-#include <QComboBox>
-#include <QTabWidget>
-#include <QMenuBar>
-#include <QToolBar>
-#include <QFileDialog>
+#include <QSplitter>
 #include <QStandardPaths>
-#include <QApplication>
-#include <QMessageBox>
-#include <QLineEdit>
-#include <QHeaderView>
-#include <QFileDialog>
-#include <QMessageBox>
-#include <QStyle>
+#include <QTabWidget>
+#include <QVBoxLayout>
 #include <QDebug>
 
 DjModeWidget::DjModeWidget(MixxxIntegration* mixxx, QWidget* parent)
@@ -40,7 +30,18 @@ DjModeWidget::DjModeWidget(MixxxIntegration* mixxx, QWidget* parent)
         connect(m_mixxx, &MixxxIntegration::deckPositionChanged, this, &DjModeWidget::onMixxxDeckPositionChanged);
         connect(m_mixxx, &MixxxIntegration::crossfaderChanged, this, &DjModeWidget::onMixxxCrossfaderChanged);
         connect(m_mixxx, &MixxxIntegration::masterVolumeChanged, this, [this](float v) {
-            if (m_masterVolume) m_masterVolume->setValue(int(v * 100));
+            if (m_masterVolume) {
+                m_masterVolume->blockSignals(true);
+                m_masterVolume->setValue(int(v * 100));
+                m_masterVolume->blockSignals(false);
+            }
+        });
+        connect(m_mixxx, &MixxxIntegration::masterLevelsChanged, this, [this](float l, float r) {
+            if (m_masterMeterL) m_masterMeterL->setValue(qBound(0, static_cast<int>(l * 100.0f), 100));
+            if (m_masterMeterR) m_masterMeterR->setValue(qBound(0, static_cast<int>(r * 100.0f), 100));
+        });
+        connect(m_mixxx, &MixxxIntegration::errorOccurred, this, [this](const QString& msg) {
+            emit statusMessage(msg);
         });
     }
 }
@@ -50,6 +51,7 @@ DjModeWidget::~DjModeWidget() = default;
 void DjModeWidget::setAudioEngine(class AudioEngine* engine)
 {
     m_audioEngine = engine;
+    if (m_mainWaveform) m_mainWaveform->setAudioEngine(engine);
     for (int i = 0; i < 4; ++i) {
         if (m_deckWidgets[i]) {
             m_deckWidgets[i]->setAudioEngine(engine);
@@ -63,80 +65,25 @@ void DjModeWidget::setupUi()
     mainLayout->setContentsMargins(0, 0, 0, 0);
     mainLayout->setSpacing(0);
 
-    // Menu/Toolbar area
-    setupMenuBar();
-    mainLayout->setMenuBar(m_menuBar);
-    mainLayout->addWidget(m_toolBar);
-
-    // Main splitter: Library (left) | Decks + Mixer (center) | Effects (right)
+    // Main splitter: Library+Streaming (left) | Decks (center) | Effects (right)
     m_mainSplitter = new QSplitter(Qt::Horizontal);
     mainLayout->addWidget(m_mainSplitter, 1);
 
-    // Left: Library Browser
     setupLibraryBrowser();
     m_mainSplitter->addWidget(m_libraryArea);
 
-    // Center: Decks + Mixer
     setupDeckWidgets();
     m_mainSplitter->addWidget(m_deckArea);
 
-    // Right: Effects
     setupEffectsPanel();
     m_mainSplitter->addWidget(m_effectsArea);
 
-    // Set splitter sizes (library: 250, decks: 900, effects: 300)
-    m_mainSplitter->setSizes({250, 900, 300});
+    m_mainSplitter->setSizes({280, 960, 280});
     m_mainSplitter->setCollapsible(0, true);
     m_mainSplitter->setCollapsible(2, true);
 
-    // Bottom: Transport bar
     setupTransportControls();
     mainLayout->addWidget(m_mixerArea);
-}
-
-void DjModeWidget::setupMenuBar()
-{
-    m_menuBar = new QMenuBar(this);
-
-    // File menu
-    auto* fileMenu = m_menuBar->addMenu(tr("&File"));
-    fileMenu->addAction(tr("&Load Track..."), this, [this]() {
-        QString file = QFileDialog::getOpenFileName(this, tr("Load Track"),
-            QString(), tr("Audio Files (*.mp3 *.wav *.flac *.ogg *.aac)"));
-        if (!file.isEmpty()) {
-            // Load to first stopped deck
-            for (int i = 1; i <= 4; ++i) {
-                if (!m_mixxx || !m_mixxx->volume(i)) { // simplified check
-                    if (m_mixxx) m_mixxx->loadTrack(i, file);
-                    break;
-                }
-            }
-        }
-    });
-    fileMenu->addSeparator();
-    fileMenu->addAction(tr("&Record Mix..."), this, &DjModeWidget::onRecordButtonClicked);
-    fileMenu->addSeparator();
-    fileMenu->addAction(tr("E&xit"), qApp, &QApplication::quit);
-
-    // View menu
-    auto* viewMenu = m_menuBar->addMenu(tr("&View"));
-    viewMenu->addAction(tr("&Library"), m_libraryArea, &QWidget::setVisible);
-    viewMenu->addAction(tr("&Effects"), m_effectsArea, &QWidget::setVisible);
-
-    // Audio menu
-    auto* audioMenu = m_menuBar->addMenu(tr("&Audio"));
-    audioMenu->addAction(tr("&Audio Settings..."), this, []() {
-        // TODO: Show audio settings dialog
-    });
-
-    // Toolbar
-    m_toolBar = new QToolBar(this);
-    m_toolBar->setIconSize(QSize(24, 24));
-    m_toolBar->addAction(style()->standardIcon(QStyle::SP_MediaPlay), tr("Play"), this, [](){});
-    m_toolBar->addAction(style()->standardIcon(QStyle::SP_MediaPause), tr("Pause"), this, [](){});
-    m_toolBar->addAction(style()->standardIcon(QStyle::SP_MediaStop), tr("Stop"), this, [](){});
-    m_toolBar->addSeparator();
-    m_toolBar->addAction(style()->standardIcon(QStyle::SP_DialogSaveButton), tr("Record"), this, &DjModeWidget::onRecordButtonClicked);
 }
 
 void DjModeWidget::setupDeckWidgets()
@@ -146,13 +93,16 @@ void DjModeWidget::setupDeckWidgets()
     deckLayout->setContentsMargins(4, 4, 4, 4);
     deckLayout->setSpacing(4);
 
-    // Top: Waveform overview
+    // Top: Active deck waveform overview
     m_mainWaveform = new WaveformWidget();
-    m_mainWaveform->setMinimumHeight(120);
-    m_mainWaveform->setMaximumHeight(180);
+    m_mainWaveform->setMinimumHeight(90);
+    m_mainWaveform->setMaximumHeight(130);
+    connect(m_mainWaveform, &WaveformWidget::positionClicked, this, [this](double pos) {
+        if (m_mixxx) m_mixxx->setPosition(m_lastActiveDeck, pos);
+    });
     deckLayout->addWidget(m_mainWaveform);
 
-    // Decks in horizontal splitter
+    // 4 Decks in horizontal splitter
     m_deckSplitter = new QSplitter(Qt::Horizontal);
     deckLayout->addWidget(m_deckSplitter, 1);
 
@@ -160,21 +110,29 @@ void DjModeWidget::setupDeckWidgets()
         m_deckWidgets[i] = new DeckWidget(i + 1, m_mixxx);
         m_deckSplitter->addWidget(m_deckWidgets[i]);
 
-        // Connect deck signals
         connect(m_deckWidgets[i], &DeckWidget::playRequested, this, [this, i](bool play) {
+            m_lastActiveDeck = i + 1;
             if (m_mixxx) play ? m_mixxx->play(i + 1) : m_mixxx->pause(i + 1);
         });
         connect(m_deckWidgets[i], &DeckWidget::cueRequested, this, [this, i](bool cue) {
             if (m_mixxx) m_mixxx->setCue(i + 1, cue);
         });
         connect(m_deckWidgets[i], &DeckWidget::syncRequested, this, [this, i]() {
-            // TODO: Implement sync
+            if (m_mixxx) {
+                m_mixxx->syncDeck(i + 1);
+                double effectiveBpm = m_mixxx->estimatedBpm(i + 1) * m_mixxx->rate(i + 1);
+                m_deckWidgets[i]->setBpm(effectiveBpm);
+            }
         });
         connect(m_deckWidgets[i], &DeckWidget::volumeChanged, this, [this, i](float vol) {
             if (m_mixxx) m_mixxx->setVolume(i + 1, vol);
         });
         connect(m_deckWidgets[i], &DeckWidget::pitchChanged, this, [this, i](double pitch) {
-            if (m_mixxx) m_mixxx->setRate(i + 1, pitch);
+            if (m_mixxx) {
+                m_mixxx->setRate(i + 1, pitch);
+                double effectiveBpm = m_mixxx->estimatedBpm(i + 1) * pitch;
+                m_deckWidgets[i]->setBpm(effectiveBpm);
+            }
         });
         connect(m_deckWidgets[i], &DeckWidget::eqChanged, this, [this, i](float h, float m, float l) {
             if (m_mixxx) m_mixxx->setEq(i + 1, h, m, l);
@@ -190,7 +148,7 @@ void DjModeWidget::setupDeckWidgets()
         });
     }
 
-    m_deckSplitter->setSizes({300, 300, 300, 300});
+    m_deckSplitter->setSizes({240, 240, 240, 240});
     m_deckSplitter->setChildrenCollapsible(false);
 }
 
@@ -201,70 +159,30 @@ void DjModeWidget::setupLibraryBrowser()
     layout->setContentsMargins(4, 4, 4, 4);
     layout->setSpacing(4);
 
-    // Search box
-    m_searchBox = new QLineEdit();
-    m_searchBox->setPlaceholderText(tr("Search library..."));
-    connect(m_searchBox, &QLineEdit::textChanged, this, [this](const QString& text) {
-        // TODO: Filter library
-        if (m_libraryBrowser) m_libraryBrowser->search(text);
+    auto* tabs = new QTabWidget(m_libraryArea);
+
+    m_libraryBrowser = new LibraryBrowser(m_mixxx, tabs);
+    connect(m_libraryBrowser, &LibraryBrowser::trackDoubleClicked, this, [this](const QString& path) {
+        if (m_mixxx) {
+            m_mixxx->loadTrack(m_nextAutoDeck, path);
+            m_nextAutoDeck = (m_nextAutoDeck % 4) + 1;
+        }
     });
-    layout->addWidget(m_searchBox);
+    connect(m_libraryBrowser, &LibraryBrowser::addToDeckRequested, this, [this](int deck, const QString& path) {
+        if (m_mixxx && !path.isEmpty()) {
+            m_mixxx->loadTrack(deck, path);
+        }
+    });
+    tabs->addTab(m_libraryBrowser, tr("Local Library"));
 
-    // Crates/Playlists tree
-    m_crateTree = new QTreeView();
-    m_crateTree->setHeaderHidden(true);
-    m_crateModel = new QStandardItemModel();
-    m_crateModel->setHorizontalHeaderLabels({tr("Library")});
-    m_crateTree->setModel(m_crateModel);
+    m_streamingBrowser = new StreamingBrowser(m_mixxx, tabs);
+    connect(m_streamingBrowser, &StreamingBrowser::openStreamingSettingsRequested,
+            this, &DjModeWidget::openStreamingSettingsRequested);
+    connect(m_streamingBrowser, &StreamingBrowser::statusMessage,
+            this, &DjModeWidget::statusMessage);
+    tabs->addTab(m_streamingBrowser, tr("Streaming"));
 
-    // Populate with dummy data
-    auto* rootItem = m_crateModel->invisibleRootItem();
-    auto* tracksItem = new QStandardItem(tr("Tracks"));
-    auto* playlistsItem = new QStandardItem(tr("Playlists"));
-    auto* cratesItem = new QStandardItem(tr("Crates"));
-    auto* historyItem = new QStandardItem(tr("History"));
-    rootItem->appendRow(tracksItem);
-    rootItem->appendRow(playlistsItem);
-    rootItem->appendRow(cratesItem);
-    rootItem->appendRow(historyItem);
-
-    // Add some dummy playlists
-    playlistsItem->appendRow(new QStandardItem(tr("All Tracks")));
-    playlistsItem->appendRow(new QStandardItem(tr("Recently Added")));
-    playlistsItem->appendRow(new QStandardItem(tr("Most Played")));
-
-    layout->addWidget(m_crateTree, 1);
-
-    // Track table
-    m_trackTable = new QTableView();
-    m_trackTable->setSelectionBehavior(QAbstractItemView::SelectRows);
-    m_trackTable->setSelectionMode(QAbstractItemView::ExtendedSelection);
-    m_trackTable->setAlternatingRowColors(true);
-    m_trackTable->horizontalHeader()->setStretchLastSection(true);
-    m_trackTable->verticalHeader()->setVisible(false);
-    m_trackTable->setShowGrid(false);
-
-    m_trackModel = new QStandardItemModel();
-    m_trackModel->setHorizontalHeaderLabels({tr("Title"), tr("Artist"), tr("BPM"), tr("Key"), tr("Duration")});
-    m_trackTable->setModel(m_trackModel);
-
-    // Add dummy tracks
-    QStringList titles = {"Midnight Drive", "Neon Dreams", "Synthwave Sunset", "Electric Pulse", "Digital Horizon"};
-    QStringList artists = {"DJ Synth", "Neon Rider", "Wave Runner", "Circuit Breaker", "Pixel Pilot"};
-    for (int i = 0; i < 5; ++i) {
-        QList<QStandardItem*> row;
-        row << new QStandardItem(titles[i]);
-        row << new QStandardItem(artists[i]);
-        row << new QStandardItem(QString::number(120 + i * 4));
-        row << new QStandardItem(QString("Am %1").arg(i + 1));
-        row << new QStandardItem(QString("%1:%2").arg(4 + i).arg(30 + i * 10, 2, 10, QChar('0')));
-        for (auto* item : row) item->setEditable(false);
-        m_trackModel->appendRow(row);
-    }
-
-    layout->addWidget(m_trackTable, 2);
-
-    connect(m_trackTable, &QTableView::doubleClicked, this, &DjModeWidget::onLibraryTrackDoubleClicked);
+    layout->addWidget(tabs, 1);
 }
 
 void DjModeWidget::setupEffectsPanel()
@@ -284,20 +202,22 @@ void DjModeWidget::setupEffectsPanel()
 void DjModeWidget::setupTransportControls()
 {
     m_mixerArea = new QWidget();
-    m_mixerArea->setFixedHeight(100);
+    m_mixerArea->setFixedHeight(96);
     m_mixerArea->setStyleSheet("background-color: #1e1e1e; border-top: 1px solid #333;");
 
     auto* layout = new QHBoxLayout(m_mixerArea);
-    layout->setContentsMargins(8, 4, 8, 4);
+    layout->setContentsMargins(12, 4, 12, 4);
     layout->setSpacing(16);
 
     // Crossfader
     auto* cfLayout = new QVBoxLayout();
-    cfLayout->addWidget(new QLabel(tr("CROSSFADER"), this), 0, Qt::AlignHCenter);
+    auto* cfHeader = new QLabel(tr("CROSSFADER (A: 1/3  |  B: 2/4)"), this);
+    cfHeader->setStyleSheet("color: #ccc; font-size: 11px;");
+    cfLayout->addWidget(cfHeader, 0, Qt::AlignHCenter);
     m_crossfader = new QSlider(Qt::Horizontal);
     m_crossfader->setRange(-100, 100);
     m_crossfader->setValue(0);
-    m_crossfader->setFixedWidth(200);
+    m_crossfader->setFixedWidth(240);
     connect(m_crossfader, &QSlider::valueChanged, this, [this](int v) {
         if (m_mixxx) m_mixxx->setCrossfader(v / 100.0f);
     });
@@ -306,14 +226,32 @@ void DjModeWidget::setupTransportControls()
 
     layout->addStretch();
 
+    // Master meters
+    auto* meterLayout = new QVBoxLayout();
+    meterLayout->addWidget(new QLabel(tr("MASTER OUT"), this), 0, Qt::AlignHCenter);
+    m_masterMeterL = new QProgressBar(this);
+    m_masterMeterL->setRange(0, 100);
+    m_masterMeterL->setValue(0);
+    m_masterMeterL->setTextVisible(false);
+    m_masterMeterL->setFixedSize(160, 10);
+    m_masterMeterL->setStyleSheet("QProgressBar { border: 1px solid #333; background: #111; } QProgressBar::chunk { background: #00cc44; }");
+    m_masterMeterR = new QProgressBar(this);
+    m_masterMeterR->setRange(0, 100);
+    m_masterMeterR->setValue(0);
+    m_masterMeterR->setTextVisible(false);
+    m_masterMeterR->setFixedSize(160, 10);
+    m_masterMeterR->setStyleSheet("QProgressBar { border: 1px solid #333; background: #111; } QProgressBar::chunk { background: #00cc44; }");
+    meterLayout->addWidget(m_masterMeterL);
+    meterLayout->addWidget(m_masterMeterR);
+    layout->addLayout(meterLayout);
+
     // Master volume
     auto* masterLayout = new QVBoxLayout();
     masterLayout->addWidget(new QLabel(tr("MASTER"), this), 0, Qt::AlignHCenter);
-    m_masterVolume = new QSlider(Qt::Vertical);
-    m_masterVolume->setRange(0, 100);
-    m_masterVolume->setValue(80);
-    m_masterVolume->setFixedHeight(80);
-    m_masterVolume->setInvertedAppearance(true);
+    m_masterVolume = new QSlider(Qt::Horizontal);
+    m_masterVolume->setRange(0, 120);
+    m_masterVolume->setValue(85);
+    m_masterVolume->setFixedWidth(120);
     connect(m_masterVolume, &QSlider::valueChanged, this, [this](int v) {
         if (m_mixxx) m_mixxx->setMasterVolume(v / 100.0f);
     });
@@ -322,16 +260,16 @@ void DjModeWidget::setupTransportControls()
 
     // Record / Broadcast buttons
     auto* btnLayout = new QVBoxLayout();
-    m_recordButton = new QPushButton(tr("● REC"));
+    m_recordButton = new QPushButton(tr("● REC MIX"));
     m_recordButton->setCheckable(true);
-    m_recordButton->setStyleSheet("QPushButton { background: #2a2a2a; color: #fff; border: 1px solid #444; padding: 8px 16px; border-radius: 4px; }"
+    m_recordButton->setStyleSheet("QPushButton { background: #2a2a2a; color: #fff; border: 1px solid #444; padding: 6px 14px; border-radius: 4px; }"
                                   "QPushButton:checked { background: #cc0000; color: #fff; }");
-    connect(m_recordButton, &QPushButton::toggled, this, &DjModeWidget::onRecordButtonClicked);
+    connect(m_recordButton, &QPushButton::clicked, this, &DjModeWidget::onRecordButtonClicked);
     btnLayout->addWidget(m_recordButton);
 
-    m_broadcastButton = new QPushButton(tr("📡 LIVE"));
+    m_broadcastButton = new QPushButton(tr("LIVE STREAM"));
     m_broadcastButton->setCheckable(true);
-    m_broadcastButton->setStyleSheet("QPushButton { background: #2a2a2a; color: #fff; border: 1px solid #444; padding: 8px 16px; border-radius: 4px; }"
+    m_broadcastButton->setStyleSheet("QPushButton { background: #2a2a2a; color: #fff; border: 1px solid #444; padding: 6px 14px; border-radius: 4px; }"
                                      "QPushButton:checked { background: #00aa00; color: #fff; }");
     connect(m_broadcastButton, &QPushButton::toggled, this, [this](bool on) {
         if (m_mixxx) {
@@ -343,10 +281,56 @@ void DjModeWidget::setupTransportControls()
     layout->addLayout(btnLayout);
 }
 
+void DjModeWidget::playOrPauseActive()
+{
+    if (!m_mixxx) return;
+    if (m_mixxx->isPlaying(m_lastActiveDeck)) m_mixxx->pause(m_lastActiveDeck);
+    else m_mixxx->play(m_lastActiveDeck);
+}
+
+void DjModeWidget::pauseAll()
+{
+    if (!m_mixxx) return;
+    for (int d = 1; d <= 4; ++d) m_mixxx->pause(d);
+}
+
+void DjModeWidget::stopAll()
+{
+    if (!m_mixxx) return;
+    for (int d = 1; d <= 4; ++d) m_mixxx->stop(d);
+}
+
+void DjModeWidget::toggleRecordMix()
+{
+    if (m_recordButton) {
+        m_recordButton->click();
+    }
+}
+
+void DjModeWidget::loadTrackDialog(int deck)
+{
+    QString file = QFileDialog::getOpenFileName(this, tr("Load Track"),
+        QStandardPaths::writableLocation(QStandardPaths::MusicLocation),
+        tr("Audio Files (*.mp3 *.wav *.flac *.ogg *.opus *.m4a *.aac *.aiff);;All Files (*)"));
+    if (!file.isEmpty() && m_mixxx) {
+        m_mixxx->loadTrack(deck, file);
+    }
+}
+
 void DjModeWidget::onMixxxDeckLoaded(int deck, const QString& path)
 {
     if (deck >= 1 && deck <= 4 && m_deckWidgets[deck - 1]) {
+        m_lastActiveDeck = deck;
         m_deckWidgets[deck - 1]->setTrackInfo(path);
+        if (m_mixxx) {
+            auto peaks = m_mixxx->waveformPeaks(deck, 600);
+            m_deckWidgets[deck - 1]->setWaveformPeaks(peaks);
+            m_deckWidgets[deck - 1]->setBpm(m_mixxx->estimatedBpm(deck));
+            if (m_mainWaveform) {
+                m_mainWaveform->setWaveformData(peaks);
+                m_mainWaveform->setPlayheadPosition(0.0);
+            }
+        }
     }
     emit trackLoaded(deck, path);
 }
@@ -362,6 +346,9 @@ void DjModeWidget::onMixxxDeckPositionChanged(int deck, double position)
 {
     if (deck >= 1 && deck <= 4 && m_deckWidgets[deck - 1]) {
         m_deckWidgets[deck - 1]->setPosition(position);
+        if (deck == m_lastActiveDeck && m_mainWaveform) {
+            m_mainWaveform->setPlayheadPosition(position);
+        }
     }
 }
 
@@ -374,35 +361,21 @@ void DjModeWidget::onMixxxCrossfaderChanged(float value)
     }
 }
 
-void DjModeWidget::onLibraryTrackDoubleClicked(const QModelIndex& index)
-{
-    if (!index.isValid() || !m_mixxx)
-        return;
-
-    QString title = m_trackModel->data(m_trackModel->index(index.row(), 0)).toString();
-    QString artist = m_trackModel->data(m_trackModel->index(index.row(), 1)).toString();
-
-    // Find first available deck
-    for (int i = 1; i <= 4; ++i) {
-        if (!m_mixxx->volume(i)) { // simplified
-            QString dummyPath = QString("/music/%1 - %2.mp3").arg(artist, title);
-            m_mixxx->loadTrack(i, dummyPath);
-            break;
-        }
-    }
-}
-
 void DjModeWidget::onRecordButtonClicked()
 {
     if (!m_mixxx)
         return;
 
     if (m_recordButton->isChecked()) {
-        QString file = QFileDialog::getSaveFileName(this, tr("Save Recording"),
-            QStandardPaths::writableLocation(QStandardPaths::MusicLocation) + "/mix.wav",
-            tr("WAV (*.wav);;FLAC (*.flac);;MP3 (*.mp3)"));
+        QString file = QFileDialog::getSaveFileName(this, tr("Save DJ Mix Recording"),
+            QStandardPaths::writableLocation(QStandardPaths::MusicLocation) + "/dj_mix.wav",
+            tr("WAV (*.wav);;FLAC (*.flac);;MP3 (*.mp3);;OGG (*.ogg)"));
         if (!file.isEmpty()) {
-            m_mixxx->startRecording(file);
+            if (!m_mixxx->startRecording(file)) {
+                m_recordButton->blockSignals(true);
+                m_recordButton->setChecked(false);
+                m_recordButton->blockSignals(false);
+            }
         } else {
             m_recordButton->blockSignals(true);
             m_recordButton->setChecked(false);

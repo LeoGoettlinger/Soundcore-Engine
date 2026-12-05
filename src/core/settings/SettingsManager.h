@@ -5,6 +5,9 @@
 #include <QMutex>
 #include <QVariant>
 #include <QString>
+#include <QStringList>
+#include <QMap>
+#include <memory>
 
 class SettingsManager : public QObject
 {

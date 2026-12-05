@@ -1,5 +1,7 @@
 # Core Library
 add_library(SoundcoreCore STATIC
+    core/audio/AudioDecoder.cpp
+    core/audio/AudioEncoder.cpp
     core/audio/AudioEngine.cpp
     core/audio/RingBuffer.cpp
     core/audio/SampleRateConverter.cpp
@@ -10,19 +12,18 @@ target_link_libraries(SoundcoreCore PUBLIC
     Qt6::Core
     Qt6::Multimedia
     Qt6::Concurrent
-    ${PORTAUDIO_LIBRARIES}
-    ${SOXR_LIBRARIES}
-    ${SQLITE3_LIBRARIES}
+    PkgConfig::PORTAUDIO
+    PkgConfig::FFMPEG
+    PkgConfig::SOXR
+    PkgConfig::SQLITE3
 )
 
 target_include_directories(SoundcoreCore PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/core
-    ${PORTAUDIO_INCLUDE_DIRS}
-    ${SOXR_INCLUDE_DIRS}
-    ${SQLITE3_INCLUDE_DIRS}
 )
 
-# DJ Library (Mixxx Integration)
+# DJ Library
 add_library(SoundcoreDJ STATIC
     dj/MixxxIntegration.cpp
 )
@@ -35,10 +36,11 @@ target_link_libraries(SoundcoreDJ PUBLIC
 )
 
 target_include_directories(SoundcoreDJ PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/dj
 )
 
-# Recording Library (Audacity Integration)
+# Recording Library
 add_library(SoundcoreRecording STATIC
     recording/AudacityIntegration.cpp
 )
@@ -46,15 +48,14 @@ add_library(SoundcoreRecording STATIC
 target_link_libraries(SoundcoreRecording PUBLIC
     Qt6::Core
     Qt6::Widgets
-    Qt6::Qml
-    Qt6::Quick
     Qt6::Sql
     SoundcoreCore
-    ${FFMPEG_LIBRARIES}
-    ${SQLITE3_LIBRARIES}
+    PkgConfig::FFMPEG
+    PkgConfig::SQLITE3
 )
 
 target_include_directories(SoundcoreRecording PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/recording
 )
 
@@ -69,14 +70,13 @@ add_library(SoundcoreHardware STATIC
 target_link_libraries(SoundcoreHardware PUBLIC
     Qt6::Core
     SoundcoreCore
-    ${LIBUSB_LIBRARIES}
-    ${HIDAPI_LIBRARIES}
+    PkgConfig::LIBUSB
+    PkgConfig::HIDAPI
 )
 
 target_include_directories(SoundcoreHardware PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/hardware
-    ${LIBUSB_INCLUDE_DIRS}
-    ${HIDAPI_INCLUDE_DIRS}
 )
 
 # Streaming Library
@@ -92,6 +92,7 @@ target_link_libraries(SoundcoreStreaming PUBLIC
 )
 
 target_include_directories(SoundcoreStreaming PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/streaming
 )
 
@@ -106,13 +107,14 @@ add_library(SoundcoreUI STATIC
     ui/TrackHeaderWidget.cpp
     ui/EffectsPanel.cpp
     ui/EffectsRackWidget.cpp
+    ui/SettingsDialog.cpp
+    ui/StreamingBrowser.cpp
+    ui/MixcastPanel.cpp
 )
 
 target_link_libraries(SoundcoreUI PUBLIC
     Qt6::Core
     Qt6::Widgets
-    Qt6::Qml
-    Qt6::Quick
     Qt6::Network
     SoundcoreCore
     SoundcoreDJ
@@ -122,9 +124,6 @@ target_link_libraries(SoundcoreUI PUBLIC
 )
 
 target_include_directories(SoundcoreUI PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/ui
 )
-
-# QML Resources
-qt6_add_resources(SoundcoreUI "resources/qml/qml.qrc")
-qt6_add_resources(SoundcoreUI "resources/icons/icons.qrc")

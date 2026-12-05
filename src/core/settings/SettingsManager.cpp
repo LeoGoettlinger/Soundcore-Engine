@@ -147,7 +147,7 @@ QMap<QString, QVariant> SettingsManager::mixcastRouting() const
 {
     QMutexLocker locker(&m_mutex);
     QVariant value = m_settings->value(kMixcastRouting);
-    if (value.type() == QVariant::Map) {
+    if (value.typeId() == QMetaType::QVariantMap) {
         return value.toMap();
     }
     return QMap<QString, QVariant>();
@@ -246,7 +246,7 @@ void SettingsManager::setStartInDjMode(bool djMode)
 QString SettingsManager::theme() const
 {
     QMutexLocker locker(&m_mutex);
-    return m_settings->value(kTheme, "system").toString();
+    return m_settings->value(kTheme, "dark").toString();
 }
 
 void SettingsManager::setTheme(const QString& theme)

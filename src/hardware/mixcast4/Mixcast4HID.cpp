@@ -1,4 +1,5 @@
 #include "Mixcast4HID.h"
+#include "Mixcast4Protocol.h"
 #include <QDebug>
 #include <QThread>
 #include <QCoreApplication>
@@ -121,14 +122,17 @@ void Mixcast4HID::close()
 {
     stopPolling();
 
+    bool wasOpen = (m_device != nullptr);
     if (m_device) {
         hid_close(m_device);
         m_device = nullptr;
     }
 
     m_devicePath.clear();
-    emit deviceDisconnected();
-    qInfo() << "Mixcast 4 HID closed";
+    if (wasOpen) {
+        emit deviceDisconnected();
+        qInfo() << "Mixcast 4 HID closed";
+    }
 }
 
 void Mixcast4HID::startPolling()
@@ -186,25 +190,23 @@ bool Mixcast4HID::readState()
 
 void Mixcast4HID::parseStateDump(const unsigned char* data, int length)
 {
-    // This is a simplified parser based on rodey's protocol
-    // Real implementation would need full protocol documentation
-
-    if (length < 2)
+    if (!data || length < 2 || data[0] != REPORT_ID_STATE)
         return;
 
-    unsigned char reportId = data[0];
-    if (reportId != REPORT_ID_STATE)
-        return;
-
-    // Parse channel states (simplified)
-    // In reality, this would parse the full 139KB state dump
-    // For now, simulate some changes
-    static int frame = 0;
-    frame++;
-
-    // Simulate fader movements (would come from actual device)
-    // m_channelStates[0].fader = (frame % 128);
-
+    QByteArray raw(reinterpret_cast<const char*>(data), length);
+    QMap<QString, QVariant> parsed;
+    if (Mixcast4Protocol::parseStateDump(raw, parsed)) {
+        for (int ch = 0; ch < 14; ++ch) {
+            QString faderKey = QString("obj_%1").arg(0x1000 + ch, 4, 16, QChar('0'));
+            if (parsed.contains(faderKey)) {
+                int val = qBound(0, parsed.value(faderKey).toInt(), 127);
+                if (m_channelStates[ch].fader != val) {
+                    m_channelStates[ch].fader = val;
+                    emit faderChanged(ch, val);
+                }
+            }
+        }
+    }
     emit stateChanged();
 }
 
@@ -308,32 +310,70 @@ bool Mixcast4HID::setChannelEQ(int channel, float high, float mid, float low)
 
 bool Mixcast4HID::setChannelHPF(int channel, bool enabled, float freq)
 {
-    Q_UNUSED(channel);
-    Q_UNUSED(enabled);
-    Q_UNUSED(freq);
-    // TODO: Implement
-    return true;
+    if (channel < 0 || channel >= 14)
+        return false;
+
+    freq = qBound(20.0f, freq, 500.0f);
+    uint16_t freqVal = static_cast<uint16_t>(freq);
+
+    QByteArray data;
+    data.append(static_cast<char>(Mixcast4Protocol::CMD_CHANNEL_HPF));
+    data.append(static_cast<char>(channel));
+    data.append(static_cast<char>(enabled ? 1 : 0));
+    data.append(static_cast<char>(freqVal & 0xFF));
+    data.append(static_cast<char>((freqVal >> 8) & 0xFF));
+
+    bool ok = writeCommand(REPORT_ID_COMMAND, data);
+    if (ok) {
+        m_channelStates[channel].hpEnabled = enabled;
+        m_channelStates[channel].hpFreq = freq;
+        emit channelStateChanged(channel);
+    }
+    return ok;
 }
 
 bool Mixcast4HID::setChannelCompressor(int channel, bool enabled, float threshold, float ratio, float attack, float release)
 {
-    Q_UNUSED(channel);
-    Q_UNUSED(enabled);
-    Q_UNUSED(threshold);
-    Q_UNUSED(ratio);
-    Q_UNUSED(attack);
-    Q_UNUSED(release);
-    // TODO: Implement
-    return true;
+    if (channel < 0 || channel >= 14)
+        return false;
+
+    QByteArray data;
+    data.append(static_cast<char>(Mixcast4Protocol::CMD_CHANNEL_COMP));
+    data.append(static_cast<char>(channel));
+    data.append(static_cast<char>(enabled ? 1 : 0));
+    data.append(static_cast<char>(qBound(-60, static_cast<int>(threshold), 0) + 60));
+    data.append(static_cast<char>(qBound(1, static_cast<int>(ratio * 10.0f), 200)));
+
+    bool ok = writeCommand(REPORT_ID_COMMAND, data);
+    if (ok) {
+        m_channelStates[channel].compEnabled = enabled;
+        m_channelStates[channel].compThreshold = threshold;
+        m_channelStates[channel].compRatio = ratio;
+        m_channelStates[channel].compAttack = attack;
+        m_channelStates[channel].compRelease = release;
+        emit channelStateChanged(channel);
+    }
+    return ok;
 }
 
 bool Mixcast4HID::setChannelGate(int channel, bool enabled, float threshold)
 {
-    Q_UNUSED(channel);
-    Q_UNUSED(enabled);
-    Q_UNUSED(threshold);
-    // TODO: Implement
-    return true;
+    if (channel < 0 || channel >= 14)
+        return false;
+
+    QByteArray data;
+    data.append(static_cast<char>(Mixcast4Protocol::CMD_CHANNEL_GATE));
+    data.append(static_cast<char>(channel));
+    data.append(static_cast<char>(enabled ? 1 : 0));
+    data.append(static_cast<char>(qBound(-80, static_cast<int>(threshold), 0) + 80));
+
+    bool ok = writeCommand(REPORT_ID_COMMAND, data);
+    if (ok) {
+        m_channelStates[channel].gateEnabled = enabled;
+        m_channelStates[channel].gateThreshold = threshold;
+        emit channelStateChanged(channel);
+    }
+    return ok;
 }
 
 bool Mixcast4HID::setChannelPan(int channel, float pan)

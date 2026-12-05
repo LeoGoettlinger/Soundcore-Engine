@@ -22,7 +22,6 @@ int RingBuffer::write(const float* data, int frames, int srcChannels, int dstCha
     frames = std::min(frames, availWrite);
 
     if (frames == 0) {
-        emit bufferOverrun();
         return 0;
     }
 
@@ -54,11 +53,6 @@ int RingBuffer::write(const float* data, int frames, int srcChannels, int dstCha
     }
 
     m_writePos.store(nextIndex(writePos, frames), std::memory_order_release);
-
-    if (availableRead() > 0) {
-        emit dataAvailable(frames);
-    }
-
     return frames;
 }
 
@@ -74,7 +68,6 @@ int RingBuffer::read(float* data, int frames, int srcChannels, int dstChannels)
     frames = std::min(frames, availRead);
 
     if (frames == 0) {
-        emit bufferUnderrun();
         return 0;
     }
 

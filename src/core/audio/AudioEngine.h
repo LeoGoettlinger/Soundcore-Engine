@@ -4,6 +4,7 @@
 #include <QVector>
 #include <QMap>
 #include <QMutex>
+#include <functional>
 #include <memory>
 #include <portaudio.h>
 #include <soxr.h>
@@ -20,6 +21,10 @@ public:
     enum class Mode { DJ, Recording };
     enum class Backend { PortAudio, JACK, PipeWire };
 
+    using AudioCallback = std::function<void(const float* input, int inChannels,
+                                             float* output, int outChannels,
+                                             int frames, double sampleRate)>;
+
     static AudioEngine& instance();
 
     bool initialize(Backend backend = Backend::PortAudio);
@@ -28,6 +33,8 @@ public:
     // Device management
     QVector<AudioDevice> getInputDevices() const;
     QVector<AudioDevice> getOutputDevices() const;
+    QString currentInputDeviceId() const;
+    QString currentOutputDeviceId() const;
     bool setInputDevice(const QString& deviceId);
     bool setOutputDevice(const QString& deviceId);
     bool setSampleRate(double sampleRate);
@@ -47,9 +54,19 @@ public:
     bool connectClients(int sourceId, int destId);
     bool disconnectClients(int sourceId, int destId);
 
+    // Real-time DSP callback registration (DJ / Recording engines)
+    int registerAudioCallback(AudioCallback cb);
+    void unregisterAudioCallback(int callbackId);
+
     // Processing
     bool startProcessing();
     void stopProcessing();
+    bool isProcessing() const;
+
+    // Diagnostics / Test tone
+    void playTestTone(int durationMs = 500, double frequencyHz = 440.0);
+    float outputRmsLeft() const;
+    float outputRmsRight() const;
 
     // Latency
     double getInputLatency() const;
@@ -58,6 +75,7 @@ public:
 
     // Getters
     double sampleRate() const { return m_sampleRate; }
+    int bufferSize() const { return m_bufferSize; }
     bool isRecording() const;
 
     // Mode switching
@@ -82,12 +100,10 @@ private:
     Mode m_mode = Mode::DJ;
     Backend m_backend = Backend::PortAudio;
     PaStream* m_stream = nullptr;
-    PaStreamParameters m_inputParams;
-    PaStreamParameters m_outputParams;
+    PaStreamParameters m_inputParams{};
+    PaStreamParameters m_outputParams{};
     double m_sampleRate = 48000.0;
     int m_bufferSize = 256;
-    QMap<int, AudioClient> m_clients;
-    QMutex m_clientsMutex;
     int m_nextClientId = 1;
 
     static int paCallback(const void* input, void* output,
@@ -97,6 +113,4 @@ private:
                           void* userData);
     void processAudio(const float* input, float* output, unsigned long frames);
     bool restartStream();
-
-private:
 };

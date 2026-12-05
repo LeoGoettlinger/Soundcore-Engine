@@ -21,6 +21,7 @@ public:
 
     void setAudioEngine(class AudioEngine* engine);
     void setTrackInfo(const QString& path);
+    void setWaveformPeaks(const QVector<float>& peaks);
     void setPlaying(bool playing);
     void setPosition(double position); // 0.0 - 1.0
     void setBpm(double bpm);
@@ -57,8 +58,10 @@ private:
 
     // Track info
     QLabel* m_trackLabel = nullptr;
+    QLabel* m_timeLabel = nullptr;
     QLabel* m_bpmLabel = nullptr;
     QLabel* m_keyLabel = nullptr;
+    double m_durationSeconds = 0.0;
 
     // Waveform
     class WaveformWidget* m_waveform = nullptr;

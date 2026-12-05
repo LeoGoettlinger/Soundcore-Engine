@@ -5,6 +5,8 @@
 #include <QStringList>
 #include <QVector>
 #include <QMap>
+#include <QVariant>
+#include <memory>
 
 class AudacityIntegration : public QObject
 {
@@ -19,8 +21,9 @@ public:
     // Project management
     bool createProject(int sampleRate = 48000, int channels = 2);
     bool openProject(const QString& filePath);
-    bool saveProject(const QString& filePath);
+    bool saveProject(const QString& filePath = QString());
     QString currentProjectPath() const;
+    int projectSampleRate() const;
 
     // Track management
     int trackCount() const;
@@ -28,6 +31,8 @@ public:
     bool removeTrack(int trackIndex);
     void setTrackName(int trackIndex, const QString& name);
     QString trackName(int trackIndex) const;
+    void setTrackInputChannel(int trackIndex, int inputChannel);
+    int trackInputChannel(int trackIndex) const;
 
     // Recording
     bool startRecording();
@@ -53,15 +58,20 @@ public:
     bool isTrackSolo(int trackIndex) const;
     void setTrackMonitor(int trackIndex, int mode); // 0=Off, 1=Auto, 2=On
     int trackMonitor(int trackIndex) const;
-    void setTrackVolume(int trackIndex, float volume); // 0.0 - 1.0 (linear) or dB
+    void setTrackVolume(int trackIndex, float volume); // 0.0 - 2.0
     float trackVolume(int trackIndex) const;
     void setTrackPan(int trackIndex, float pan); // -1.0 (L) to 1.0 (R)
     float trackPan(int trackIndex) const;
+    float trackLevel(int trackIndex) const;
+
+    // Master
+    void setMasterVolume(float volume);
+    float masterVolume() const;
 
     // Audio data
-    bool importAudio(int trackIndex, const QString& filePath, double position = 0.0);
+    bool importAudio(int trackIndex, const QString& filePath, double positionSeconds = 0.0);
     QVector<float> getWaveformData(int trackIndex, int startSample, int numSamples);
-    QVector<float> getWaveformPeaks(int trackIndex, int numPeaks); // For overview
+    QVector<float> getWaveformPeaks(int trackIndex, int numPeaks);
 
     // Editing
     void cut();
@@ -72,11 +82,15 @@ public:
     void joinClips(int trackIndex);
     void setSelection(double start, double end);
     void setSelection(int trackIndex, double start, double end);
+    bool undo();
+    bool redo();
+    bool canUndo() const;
+    bool canRedo() const;
 
     // Effects
     QStringList availableEffects() const;
-    bool applyEffect(int trackIndex, const QString& effectName, const QMap<QString, QVariant>& parameters);
-    bool applyEffectToSelection(const QString& effectName, const QMap<QString, QVariant>& parameters);
+    bool applyEffect(int trackIndex, const QString& effectName, const QMap<QString, QVariant>& parameters = {});
+    bool applyEffectToSelection(const QString& effectName, const QMap<QString, QVariant>& parameters = {});
 
     // Export
     bool exportAudio(const QString& filePath, const QString& format, int sampleRate = -1, int bitDepth = -1);
@@ -84,6 +98,9 @@ public:
 
     // Mixcast 4 specific
     void setupMixcastRecording(); // Creates 14 tracks with correct input mapping
+
+    // Real-time DSP callback (also public for unit tests)
+    void processAudio(const float* input, int inChannels, float* output, int outChannels, int frames, double sampleRate);
 
 signals:
     void projectCreated(const QString& path);
@@ -97,10 +114,12 @@ signals:
     void positionChanged(double position);
     void trackAdded(int index);
     void trackRemoved(int index);
+    void trackWaveformChanged(int index);
     void trackArmedChanged(int track, bool armed);
     void trackMuteChanged(int track, bool muted);
     void trackSoloChanged(int track, bool solo);
     void levelMeterUpdate(int track, float level);
+    void masterLevelsChanged(float left, float right);
     void errorOccurred(const QString& message);
 
 private:

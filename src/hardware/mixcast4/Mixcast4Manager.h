@@ -3,6 +3,9 @@
 #include <QObject>
 #include <QMap>
 #include <QString>
+#include <QStringList>
+#include <QVariant>
+#include <memory>
 #include "Mixcast4HID.h"
 
 class Mixcast4Manager : public QObject
@@ -15,6 +18,8 @@ public:
     void shutdown();
 
     Mixcast4HID* hid() const { return m_hid.get(); }
+    bool isConnected() const { return m_hid && m_hid->isOpen(); }
+    void refreshDevices();
 
     // High-level control
     bool setChannelStrip(int channel, const QString& parameter, const QVariant& value);

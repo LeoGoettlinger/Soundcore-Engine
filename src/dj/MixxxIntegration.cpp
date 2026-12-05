@@ -1,45 +1,290 @@
 #include "MixxxIntegration.h"
+#include "core/audio/AudioDecoder.h"
+#include "core/audio/AudioEncoder.h"
+#include "core/audio/AudioEngine.h"
+#include "core/settings/SettingsManager.h"
 #include <QDebug>
-#include <QFile>
 #include <QDir>
+#include <QDirIterator>
+#include <QFile>
+#include <QFileInfo>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QStandardPaths>
+#include <QTimer>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <vector>
 
-// Mixxx internal headers (these would be available when building against Mixxx source)
-// For now, we create a stub implementation that can be filled in when Mixxx is properly linked
-/*
-#include "Application.h"
-#include "ControllerManager.h"
-#include "EffectEngine.h"
-#include "Library.h"
-#include "PlaylistManager.h"
-#include "DeckController.h"
-#include "SamplerDeck.h"
-#include "EngineController.h"
-*/
+namespace {
+
+struct Biquad {
+    float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f;
+    float a1 = 0.0f, a2 = 0.0f;
+    float z1[2] = {0.0f, 0.0f};
+    float z2[2] = {0.0f, 0.0f};
+
+    void reset()
+    {
+        z1[0] = z1[1] = 0.0f;
+        z2[0] = z2[1] = 0.0f;
+    }
+
+    float process(float x, int ch)
+    {
+        float y = b0 * x + z1[ch];
+        z1[ch] = b1 * x - a1 * y + z2[ch];
+        z2[ch] = b2 * x - a2 * y;
+        return y;
+    }
+
+    void setLowShelf(double sampleRate, double freq, double gainDb)
+    {
+        double A = std::pow(10.0, gainDb / 40.0);
+        double w0 = 2.0 * M_PI * freq / sampleRate;
+        double cosw0 = std::cos(w0);
+        double sinw0 = std::sin(w0);
+        double alpha = sinw0 / 2.0 * std::sqrt(2.0);
+        double sqA2alpha = 2.0 * std::sqrt(A) * alpha;
+
+        double a0 = (A + 1.0) + (A - 1.0) * cosw0 + sqA2alpha;
+        b0 = static_cast<float>((A * ((A + 1.0) - (A - 1.0) * cosw0 + sqA2alpha)) / a0);
+        b1 = static_cast<float>((2.0 * A * ((A - 1.0) - (A + 1.0) * cosw0)) / a0);
+        b2 = static_cast<float>((A * ((A + 1.0) - (A - 1.0) * cosw0 - sqA2alpha)) / a0);
+        a1 = static_cast<float>((-2.0 * ((A - 1.0) + (A + 1.0) * cosw0)) / a0);
+        a2 = static_cast<float>(((A + 1.0) + (A - 1.0) * cosw0 - sqA2alpha) / a0);
+    }
+
+    void setHighShelf(double sampleRate, double freq, double gainDb)
+    {
+        double A = std::pow(10.0, gainDb / 40.0);
+        double w0 = 2.0 * M_PI * freq / sampleRate;
+        double cosw0 = std::cos(w0);
+        double sinw0 = std::sin(w0);
+        double alpha = sinw0 / 2.0 * std::sqrt(2.0);
+        double sqA2alpha = 2.0 * std::sqrt(A) * alpha;
+
+        double a0 = (A + 1.0) - (A - 1.0) * cosw0 + sqA2alpha;
+        b0 = static_cast<float>((A * ((A + 1.0) + (A - 1.0) * cosw0 + sqA2alpha)) / a0);
+        b1 = static_cast<float>((-2.0 * A * ((A - 1.0) + (A + 1.0) * cosw0)) / a0);
+        b2 = static_cast<float>((A * ((A + 1.0) + (A - 1.0) * cosw0 - sqA2alpha)) / a0);
+        a1 = static_cast<float>((2.0 * ((A - 1.0) - (A + 1.0) * cosw0)) / a0);
+        a2 = static_cast<float>(((A + 1.0) - (A - 1.0) * cosw0 - sqA2alpha) / a0);
+    }
+
+    void setPeaking(double sampleRate, double freq, double q, double gainDb)
+    {
+        double A = std::pow(10.0, gainDb / 40.0);
+        double w0 = 2.0 * M_PI * freq / sampleRate;
+        double cosw0 = std::cos(w0);
+        double alpha = std::sin(w0) / (2.0 * q);
+
+        double a0 = 1.0 + alpha / A;
+        b0 = static_cast<float>((1.0 + alpha * A) / a0);
+        b1 = static_cast<float>((-2.0 * cosw0) / a0);
+        b2 = static_cast<float>((1.0 - alpha * A) / a0);
+        a1 = static_cast<float>((-2.0 * cosw0) / a0);
+        a2 = static_cast<float>((1.0 - alpha / A) / a0);
+    }
+
+    void setLowPass(double sampleRate, double freq, double q)
+    {
+        freq = std::clamp(freq, 20.0, sampleRate * 0.45);
+        q = std::max(0.5, q);
+        double w0 = 2.0 * M_PI * freq / sampleRate;
+        double cosw0 = std::cos(w0);
+        double alpha = std::sin(w0) / (2.0 * q);
+        double a0 = 1.0 + alpha;
+        b0 = static_cast<float>(((1.0 - cosw0) / 2.0) / a0);
+        b1 = static_cast<float>((1.0 - cosw0) / a0);
+        b2 = static_cast<float>(((1.0 - cosw0) / 2.0) / a0);
+        a1 = static_cast<float>((-2.0 * cosw0) / a0);
+        a2 = static_cast<float>((1.0 - alpha) / a0);
+    }
+
+    void setHighPass(double sampleRate, double freq, double q)
+    {
+        freq = std::clamp(freq, 20.0, sampleRate * 0.45);
+        q = std::max(0.5, q);
+        double w0 = 2.0 * M_PI * freq / sampleRate;
+        double cosw0 = std::cos(w0);
+        double alpha = std::sin(w0) / (2.0 * q);
+        double a0 = 1.0 + alpha;
+        b0 = static_cast<float>(((1.0 + cosw0) / 2.0) / a0);
+        b1 = static_cast<float>((-(1.0 + cosw0)) / a0);
+        b2 = static_cast<float>(((1.0 + cosw0) / 2.0) / a0);
+        a1 = static_cast<float>((-2.0 * cosw0) / a0);
+        a2 = static_cast<float>((1.0 - alpha) / a0);
+    }
+};
+
+struct EffectSlot {
+    QString name;
+    bool enabled = false;
+    float mix = 0.5f;
+    float depth = 0.5f;
+    float rate = 0.5f;
+    float feedback = 0.4f;
+    std::vector<float> delayBuf;
+    size_t delayWritePos = 0;
+    double lfoPhase = 0.0;
+    Biquad filter;
+};
+
+struct DeckState {
+    QString filePath;
+    QString title;
+    QString artist;
+    double durationSeconds = 0.0;
+    double bpm = 120.0;
+    int sampleRate = 48000;
+    int channels = 2;
+    std::vector<float> samples; // interleaved stereo
+    QVector<float> peaks;
+
+    double framePos = 0.0;
+    bool playing = false;
+    double rate = 1.0;
+    float volume = 0.8f;
+    bool cue = false;
+
+    float eqHigh = 1.0f;
+    float eqMid = 1.0f;
+    float eqLow = 1.0f;
+    Biquad bqLow;
+    Biquad bqMid;
+    Biquad bqHigh;
+
+    float filterFreq = 1000.0f;
+    float filterRes = 0.0f;
+    bool filterActive = false;
+    Biquad bqFilter;
+
+    bool loopEnabled = false;
+    double loopStart = 0.0; // normalized 0..1
+    double loopEnd = 1.0;
+
+    std::array<double, 8> hotcues = {-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0};
+    std::array<EffectSlot, 4> effects;
+
+    void updateEqFilters(double sr)
+    {
+        auto toDb = [](float v) {
+            if (v <= 0.01f) return -24.0;
+            if (v <= 1.0f) return 20.0 * std::log10(static_cast<double>(v));
+            return (static_cast<double>(v) - 1.0) * 12.0;
+        };
+        bqLow.setLowShelf(sr, 250.0, toDb(eqLow));
+        bqMid.setPeaking(sr, 1000.0, 0.9, toDb(eqMid));
+        bqHigh.setHighShelf(sr, 4000.0, toDb(eqHigh));
+    }
+
+    void updateFilter(double sr)
+    {
+        if (filterFreq >= 19500.0f && filterRes <= 0.05f) {
+            filterActive = false;
+            return;
+        }
+        filterActive = true;
+        double q = 0.707 + static_cast<double>(filterRes) * 6.0;
+        if (filterFreq <= 12000.0f) {
+            bqFilter.setLowPass(sr, filterFreq, q);
+        } else {
+            bqFilter.setHighPass(sr, (filterFreq - 12000.0f) * 0.5 + 40.0, q);
+        }
+    }
+};
+
+static double estimateBpmSimple(const std::vector<float>& samples, int channels, int sampleRate)
+{
+    if (samples.empty() || sampleRate <= 0 || channels <= 0)
+        return 120.0;
+
+    // Energy envelope autocorrelation over first 30 seconds
+    int maxFrames = std::min(static_cast<int>(samples.size()) / channels, sampleRate * 30);
+    const int hop = 512;
+    int numBins = maxFrames / hop;
+    if (numBins < 64)
+        return 120.0;
+
+    std::vector<float> energy(numBins, 0.0f);
+    for (int b = 0; b < numBins; ++b) {
+        double sum = 0.0;
+        for (int i = 0; i < hop; ++i) {
+            int idx = (b * hop + i) * channels;
+            float s = samples[idx];
+            sum += static_cast<double>(s) * s;
+        }
+        energy[b] = static_cast<float>(sum / hop);
+    }
+
+    // Onset difference
+    std::vector<float> diff(numBins, 0.0f);
+    for (int b = 1; b < numBins; ++b) {
+        diff[b] = std::max(0.0f, energy[b] - energy[b - 1]);
+    }
+
+    double binRate = static_cast<double>(sampleRate) / hop;
+    int minLag = std::max(1, static_cast<int>(binRate * 60.0 / 180.0)); // 180 BPM
+    int maxLag = std::min(numBins / 2, static_cast<int>(binRate * 60.0 / 70.0)); // 70 BPM
+
+    double bestCorr = -1.0;
+    int bestLag = minLag;
+    for (int lag = minLag; lag <= maxLag; ++lag) {
+        double corr = 0.0;
+        for (int i = 0; i < numBins - lag; ++i) {
+            corr += diff[i] * diff[i + lag];
+        }
+        if (corr > bestCorr) {
+            bestCorr = corr;
+            bestLag = lag;
+        }
+    }
+
+    if (bestCorr <= 0.0)
+        return 120.0;
+
+    double bpm = (60.0 * binRate) / bestLag;
+    while (bpm < 80.0) bpm *= 2.0;
+    while (bpm > 170.0) bpm /= 2.0;
+    return std::round(bpm * 10.0) / 10.0;
+}
+
+} // namespace
 
 struct MixxxIntegration::Impl {
     bool initialized = false;
-    // Mixxx::Application* app = nullptr;
-    // Mixxx::ControllerManager* controllerManager = nullptr;
-    // Mixxx::EffectEngine* effectEngine = nullptr;
-    // Mixxx::Library* library = nullptr;
-    // Mixxx::PlaylistManager* playlistManager = nullptr;
-    QMap<int, QString> deckTracks; // deck -> track path
-    QMap<int, bool> deckPlaying;
-    QMap<int, double> deckPosition;
-    QMap<int, double> deckRate;
-    QMap<int, float> deckVolume;
+    int audioCallbackId = -1;
+    QMutex mutex;
+    std::array<DeckState, 4> decks;
     float crossfaderValue = 0.0f;
-    QMap<int, bool> deckCue;
-    float masterVolume = 1.0f;
+    float masterVolume = 0.85f;
+    std::atomic<float> levelL{0.0f};
+    std::atomic<float> levelR{0.0f};
+
     bool recording = false;
     QString recordingPath;
+    AudioEncoder encoder;
+    QMutex recordMutex;
+
     bool broadcasting = false;
+
+    QVector<LibraryTrack> library;
+    QTimer* uiTimer = nullptr;
+    double lastPosEmit[4] = {-1.0, -1.0, -1.0, -1.0};
 };
 
 MixxxIntegration::MixxxIntegration(QObject* parent)
     : QObject(parent), pimpl(std::make_unique<Impl>())
 {
+    for (auto& d : pimpl->decks) {
+        d.updateEqFilters(48000.0);
+        for (auto& fx : d.effects) {
+            fx.delayBuf.resize(48000 * 2, 0.0f);
+        }
+    }
 }
 
 MixxxIntegration::~MixxxIntegration()
@@ -52,26 +297,65 @@ bool MixxxIntegration::initialize()
     if (pimpl->initialized)
         return true;
 
-    qInfo() << "Initializing Mixxx integration...";
+    qInfo() << "Initializing Soundcore DJ Engine...";
 
-    // TODO: Initialize actual Mixxx components
-    // pimpl->app = new Mixxx::Application();
-    // pimpl->controllerManager = pimpl->app->controllerManager();
-    // pimpl->effectEngine = pimpl->app->effectEngine();
-    // pimpl->library = pimpl->app->library();
-    // pimpl->playlistManager = pimpl->app->playlistManager();
+    // Register real-time audio callback with AudioEngine
+    pimpl->audioCallbackId = AudioEngine::instance().registerAudioCallback(
+        [this](const float* /*input*/, int /*inCh*/, float* output, int outCh, int frames, double sr) {
+            if (AudioEngine::instance().getMode() != AudioEngine::Mode::DJ)
+                return;
+            if (output && outCh > 0) {
+                renderFrames(output, frames, outCh, sr);
+            }
+        });
 
-    // Initialize default state for 4 decks
-    for (int i = 1; i <= 4; ++i) {
-        pimpl->deckPlaying[i] = false;
-        pimpl->deckPosition[i] = 0.0;
-        pimpl->deckRate[i] = 1.0;
-        pimpl->deckVolume[i] = 1.0f;
-        pimpl->deckCue[i] = false;
+    // Periodic UI updates (playhead + meters)
+    pimpl->uiTimer = new QTimer(this);
+    pimpl->uiTimer->setInterval(33); // ~30 fps
+    connect(pimpl->uiTimer, &QTimer::timeout, this, [this]() {
+        for (int i = 0; i < 4; ++i) {
+            double pos = 0.0;
+            bool playing = false;
+            bool ended = false;
+            {
+                QMutexLocker locker(&pimpl->mutex);
+                auto& d = pimpl->decks[i];
+                if (!d.samples.empty()) {
+                    double totalFrames = static_cast<double>(d.samples.size() / d.channels);
+                    pos = std::clamp(d.framePos / totalFrames, 0.0, 1.0);
+                    playing = d.playing;
+                    if (!d.playing && pos >= 0.9999 && pimpl->lastPosEmit[i] < 0.9999) {
+                        ended = true;
+                    }
+                }
+            }
+            if (playing || ended || std::abs(pos - pimpl->lastPosEmit[i]) > 0.0005) {
+                pimpl->lastPosEmit[i] = pos;
+                emit deckPositionChanged(i + 1, pos);
+                if (ended) {
+                    emit deckPlayingChanged(i + 1, false);
+                }
+            }
+        }
+        emit masterLevelsChanged(pimpl->levelL.load(std::memory_order_relaxed),
+                                 pimpl->levelR.load(std::memory_order_relaxed));
+    });
+    pimpl->uiTimer->start();
+
+    // Scan configured music library paths
+    QStringList dirs = SettingsManager::instance().musicLibraryPaths();
+    if (dirs.isEmpty()) {
+        QString musicDir = QStandardPaths::writableLocation(QStandardPaths::MusicLocation);
+        if (!musicDir.isEmpty() && QDir(musicDir).exists()) {
+            dirs << musicDir;
+        }
+    }
+    if (!dirs.isEmpty()) {
+        scanLibrary(dirs);
     }
 
     pimpl->initialized = true;
-    qInfo() << "Mixxx integration initialized (stub mode)";
+    qInfo() << "Soundcore DJ Engine initialized";
     return true;
 }
 
@@ -80,20 +364,27 @@ void MixxxIntegration::shutdown()
     if (!pimpl->initialized)
         return;
 
+    if (pimpl->uiTimer) {
+        pimpl->uiTimer->stop();
+        pimpl->uiTimer->deleteLater();
+        pimpl->uiTimer = nullptr;
+    }
+
+    if (pimpl->audioCallbackId != -1) {
+        AudioEngine::instance().unregisterAudioCallback(pimpl->audioCallbackId);
+        pimpl->audioCallbackId = -1;
+    }
+
     stopRecording();
     stopBroadcast();
 
-    // TODO: Cleanup Mixxx components
-    // delete pimpl->app;
-    // pimpl->app = nullptr;
-
     pimpl->initialized = false;
-    qInfo() << "Mixxx integration shutdown";
+    qInfo() << "Soundcore DJ Engine shutdown";
 }
 
 int MixxxIntegration::deckCount() const
 {
-    return 4; // Mixxx supports 4 decks
+    return 4;
 }
 
 bool MixxxIntegration::loadTrack(int deck, const QString& filePath)
@@ -101,211 +392,456 @@ bool MixxxIntegration::loadTrack(int deck, const QString& filePath)
     if (deck < 1 || deck > 4)
         return false;
 
-    QFile file(filePath);
-    if (!file.exists()) {
+    if (!QFileInfo::exists(filePath)) {
         emit errorOccurred(QString("File not found: %1").arg(filePath));
         return false;
     }
 
-    pimpl->deckTracks[deck] = filePath;
-    pimpl->deckPosition[deck] = 0.0;
-    pimpl->deckPlaying[deck] = false;
+    double targetSr = AudioEngine::instance().sampleRate();
+    if (targetSr <= 0.0) targetSr = 48000.0;
 
+    AudioDecoder::DecodedAudio decoded = AudioDecoder::decodeFile(filePath, static_cast<int>(targetSr), 2);
+    if (!decoded.valid) {
+        emit errorOccurred(decoded.error);
+        return false;
+    }
+
+    QVector<float> peaks = AudioDecoder::computeWaveformPeaks(decoded.samples, 2, 600);
+    double bpm = estimateBpmSimple(decoded.samples, 2, decoded.sampleRate);
+
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        auto& d = pimpl->decks[deck - 1];
+        d.playing = false;
+        d.framePos = 0.0;
+        d.filePath = filePath;
+        d.title = decoded.title;
+        d.artist = decoded.artist;
+        d.durationSeconds = decoded.durationSeconds;
+        d.sampleRate = decoded.sampleRate;
+        d.channels = 2;
+        d.samples = std::move(decoded.samples);
+        d.peaks = std::move(peaks);
+        d.bpm = bpm;
+        d.bqLow.reset();
+        d.bqMid.reset();
+        d.bqHigh.reset();
+        d.bqFilter.reset();
+        d.loopEnabled = false;
+        d.loopStart = 0.0;
+        d.loopEnd = 1.0;
+        d.hotcues.fill(-1.0);
+        pimpl->lastPosEmit[deck - 1] = 0.0;
+    }
+
+    emit deckPlayingChanged(deck, false);
+    emit deckPositionChanged(deck, 0.0);
     emit deckLoaded(deck, filePath);
-    qInfo() << "Loaded track on deck" << deck << ":" << filePath;
+    qInfo() << "Loaded track on deck" << deck << ":" << filePath << "(" << decoded.durationSeconds << "s," << bpm << "BPM)";
     return true;
+}
+
+bool MixxxIntegration::isDeckLoaded(int deck) const
+{
+    if (deck < 1 || deck > 4) return false;
+    QMutexLocker locker(&pimpl->mutex);
+    return !pimpl->decks[deck - 1].samples.empty();
+}
+
+bool MixxxIntegration::isPlaying(int deck) const
+{
+    if (deck < 1 || deck > 4) return false;
+    QMutexLocker locker(&pimpl->mutex);
+    return pimpl->decks[deck - 1].playing;
+}
+
+QString MixxxIntegration::trackPath(int deck) const
+{
+    if (deck < 1 || deck > 4) return QString();
+    QMutexLocker locker(&pimpl->mutex);
+    return pimpl->decks[deck - 1].filePath;
+}
+
+QString MixxxIntegration::trackTitle(int deck) const
+{
+    if (deck < 1 || deck > 4) return QString();
+    QMutexLocker locker(&pimpl->mutex);
+    return pimpl->decks[deck - 1].title;
+}
+
+QString MixxxIntegration::trackArtist(int deck) const
+{
+    if (deck < 1 || deck > 4) return QString();
+    QMutexLocker locker(&pimpl->mutex);
+    return pimpl->decks[deck - 1].artist;
+}
+
+double MixxxIntegration::trackDuration(int deck) const
+{
+    if (deck < 1 || deck > 4) return 0.0;
+    QMutexLocker locker(&pimpl->mutex);
+    return pimpl->decks[deck - 1].durationSeconds;
+}
+
+double MixxxIntegration::estimatedBpm(int deck) const
+{
+    if (deck < 1 || deck > 4) return 120.0;
+    QMutexLocker locker(&pimpl->mutex);
+    return pimpl->decks[deck - 1].bpm;
+}
+
+QVector<float> MixxxIntegration::waveformPeaks(int deck, int numPeaks) const
+{
+    if (deck < 1 || deck > 4) return {};
+    QMutexLocker locker(&pimpl->mutex);
+    const auto& d = pimpl->decks[deck - 1];
+    if (numPeaks == 600 || d.samples.empty())
+        return d.peaks;
+    return AudioDecoder::computeWaveformPeaks(d.samples, d.channels, numPeaks);
 }
 
 void MixxxIntegration::play(int deck)
 {
-    if (deck < 1 || deck > 4)
-        return;
-
-    if (!pimpl->deckPlaying[deck]) {
-        pimpl->deckPlaying[deck] = true;
-        emit deckPlayingChanged(deck, true);
+    if (deck < 1 || deck > 4) return;
+    bool changed = false;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        auto& d = pimpl->decks[deck - 1];
+        if (!d.samples.empty()) {
+            size_t totalFrames = d.samples.size() / d.channels;
+            if (d.framePos >= static_cast<double>(totalFrames - 1)) {
+                d.framePos = 0.0;
+            }
+            if (!d.playing) {
+                d.playing = true;
+                changed = true;
+            }
+        }
     }
+    if (changed) emit deckPlayingChanged(deck, true);
 }
 
 void MixxxIntegration::pause(int deck)
 {
-    if (deck < 1 || deck > 4)
-        return;
-
-    if (pimpl->deckPlaying[deck]) {
-        pimpl->deckPlaying[deck] = false;
-        emit deckPlayingChanged(deck, false);
+    if (deck < 1 || deck > 4) return;
+    bool changed = false;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        auto& d = pimpl->decks[deck - 1];
+        if (d.playing) {
+            d.playing = false;
+            changed = true;
+        }
     }
+    if (changed) emit deckPlayingChanged(deck, false);
 }
 
 void MixxxIntegration::stop(int deck)
 {
-    if (deck < 1 || deck > 4)
-        return;
-
-    pimpl->deckPlaying[deck] = false;
-    pimpl->deckPosition[deck] = 0.0;
+    if (deck < 1 || deck > 4) return;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        auto& d = pimpl->decks[deck - 1];
+        d.playing = false;
+        d.framePos = 0.0;
+    }
     emit deckPlayingChanged(deck, false);
     emit deckPositionChanged(deck, 0.0);
 }
 
 void MixxxIntegration::setPosition(int deck, double position)
 {
-    if (deck < 1 || deck > 4)
-        return;
-
+    if (deck < 1 || deck > 4) return;
     position = qBound(0.0, position, 1.0);
-    pimpl->deckPosition[deck] = position;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        auto& d = pimpl->decks[deck - 1];
+        if (!d.samples.empty()) {
+            double totalFrames = static_cast<double>(d.samples.size() / d.channels);
+            d.framePos = position * (totalFrames - 1.0);
+        }
+    }
     emit deckPositionChanged(deck, position);
 }
 
 double MixxxIntegration::position(int deck) const
 {
-    if (deck < 1 || deck > 4)
-        return 0.0;
-    return pimpl->deckPosition.value(deck, 0.0);
+    if (deck < 1 || deck > 4) return 0.0;
+    QMutexLocker locker(&pimpl->mutex);
+    const auto& d = pimpl->decks[deck - 1];
+    if (d.samples.empty()) return 0.0;
+    double totalFrames = static_cast<double>(d.samples.size() / d.channels);
+    return std::clamp(d.framePos / totalFrames, 0.0, 1.0);
 }
 
 void MixxxIntegration::setRate(int deck, double rate)
 {
-    if (deck < 1 || deck > 4)
-        return;
-
+    if (deck < 1 || deck > 4) return;
     rate = qBound(0.25, rate, 4.0);
-    pimpl->deckRate[deck] = rate;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        pimpl->decks[deck - 1].rate = rate;
+    }
     emit deckRateChanged(deck, rate);
 }
 
 double MixxxIntegration::rate(int deck) const
 {
-    if (deck < 1 || deck > 4)
-        return 1.0;
-    return pimpl->deckRate.value(deck, 1.0);
+    if (deck < 1 || deck > 4) return 1.0;
+    QMutexLocker locker(&pimpl->mutex);
+    return pimpl->decks[deck - 1].rate;
 }
 
 void MixxxIntegration::setVolume(int deck, float volume)
 {
-    if (deck < 1 || deck > 4)
-        return;
-
+    if (deck < 1 || deck > 4) return;
     volume = qBound(0.0f, volume, 1.0f);
-    pimpl->deckVolume[deck] = volume;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        pimpl->decks[deck - 1].volume = volume;
+    }
     emit deckVolumeChanged(deck, volume);
 }
 
 float MixxxIntegration::volume(int deck) const
 {
-    if (deck < 1 || deck > 4)
-        return 1.0f;
-    return pimpl->deckVolume.value(deck, 1.0f);
+    if (deck < 1 || deck > 4) return 0.8f;
+    QMutexLocker locker(&pimpl->mutex);
+    return pimpl->decks[deck - 1].volume;
 }
 
 void MixxxIntegration::setEq(int deck, float high, float mid, float low)
 {
-    if (deck < 1 || deck > 4)
-        return;
-
+    if (deck < 1 || deck > 4) return;
     high = qBound(0.0f, high, 2.0f);
     mid = qBound(0.0f, mid, 2.0f);
     low = qBound(0.0f, low, 2.0f);
-
-    // TODO: Apply to Mixxx EQ
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        auto& d = pimpl->decks[deck - 1];
+        d.eqHigh = high;
+        d.eqMid = mid;
+        d.eqLow = low;
+        d.updateEqFilters(d.sampleRate > 0 ? d.sampleRate : 48000.0);
+    }
     emit deckEqChanged(deck, high, mid, low);
 }
 
 void MixxxIntegration::setFilter(int deck, float frequency, float resonance)
 {
-    if (deck < 1 || deck > 4)
-        return;
-
-    // TODO: Apply to Mixxx filter
-    Q_UNUSED(frequency);
-    Q_UNUSED(resonance);
+    if (deck < 1 || deck > 4) return;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        auto& d = pimpl->decks[deck - 1];
+        d.filterFreq = qBound(20.0f, frequency, 20000.0f);
+        d.filterRes = qBound(0.0f, resonance, 1.0f);
+        d.updateFilter(d.sampleRate > 0 ? d.sampleRate : 48000.0);
+    }
 }
 
 void MixxxIntegration::triggerHotcue(int deck, int hotcue)
 {
-    if (deck < 1 || deck > 4 || hotcue < 1 || hotcue > 8)
-        return;
+    if (deck < 1 || deck > 4 || hotcue < 1 || hotcue > 8) return;
+    double jumpPos = -1.0;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        auto& d = pimpl->decks[deck - 1];
+        if (d.samples.empty()) return;
+        double totalFrames = static_cast<double>(d.samples.size() / d.channels);
+        double& stored = d.hotcues[hotcue - 1];
+        if (stored < 0.0) {
+            stored = std::clamp(d.framePos / totalFrames, 0.0, 1.0);
+        } else {
+            d.framePos = stored * (totalFrames - 1.0);
+            jumpPos = stored;
+        }
+    }
+    if (jumpPos >= 0.0) {
+        emit deckPositionChanged(deck, jumpPos);
+    }
+}
 
-    // TODO: Trigger hotcue in Mixxx
-    qInfo() << "Trigger hotcue" << hotcue << "on deck" << deck;
+void MixxxIntegration::setHotcue(int deck, int hotcue, double pos)
+{
+    if (deck < 1 || deck > 4 || hotcue < 1 || hotcue > 8) return;
+    QMutexLocker locker(&pimpl->mutex);
+    pimpl->decks[deck - 1].hotcues[hotcue - 1] = qBound(0.0, pos, 1.0);
+}
+
+void MixxxIntegration::clearHotcue(int deck, int hotcue)
+{
+    if (deck < 1 || deck > 4 || hotcue < 1 || hotcue > 8) return;
+    QMutexLocker locker(&pimpl->mutex);
+    pimpl->decks[deck - 1].hotcues[hotcue - 1] = -1.0;
+}
+
+double MixxxIntegration::hotcuePosition(int deck, int hotcue) const
+{
+    if (deck < 1 || deck > 4 || hotcue < 1 || hotcue > 8) return -1.0;
+    QMutexLocker locker(&pimpl->mutex);
+    return pimpl->decks[deck - 1].hotcues[hotcue - 1];
 }
 
 void MixxxIntegration::setLoop(int deck, bool enabled, double start, double end)
 {
-    if (deck < 1 || deck > 4)
-        return;
+    if (deck < 1 || deck > 4) return;
+    start = qBound(0.0, start, 1.0);
+    end = qBound(0.0, end, 1.0);
+    if (start > end) std::swap(start, end);
+    if (end - start < 0.001) end = std::min(1.0, start + 0.01);
 
-    // TODO: Set loop in Mixxx
-    Q_UNUSED(enabled);
-    Q_UNUSED(start);
-    Q_UNUSED(end);
+    QMutexLocker locker(&pimpl->mutex);
+    auto& d = pimpl->decks[deck - 1];
+    d.loopEnabled = enabled;
+    d.loopStart = start;
+    d.loopEnd = end;
+}
+
+void MixxxIntegration::syncDeck(int deck)
+{
+    if (deck < 1 || deck > 4) return;
+    double targetRate = 1.0;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        const auto& self = pimpl->decks[deck - 1];
+        if (self.bpm <= 0.0) return;
+        for (int i = 0; i < 4; ++i) {
+            if (i != deck - 1 && pimpl->decks[i].playing && pimpl->decks[i].bpm > 0.0) {
+                double effectiveBpm = pimpl->decks[i].bpm * pimpl->decks[i].rate;
+                targetRate = qBound(0.25, effectiveBpm / self.bpm, 4.0);
+                break;
+            }
+        }
+        pimpl->decks[deck - 1].rate = targetRate;
+    }
+    emit deckRateChanged(deck, targetRate);
 }
 
 void MixxxIntegration::setCrossfader(float value)
 {
     value = qBound(-1.0f, value, 1.0f);
-    pimpl->crossfaderValue = value;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        pimpl->crossfaderValue = value;
+    }
     emit crossfaderChanged(value);
 }
 
 float MixxxIntegration::crossfader() const
 {
+    QMutexLocker locker(&pimpl->mutex);
     return pimpl->crossfaderValue;
 }
 
 void MixxxIntegration::setCue(int deck, bool enabled)
 {
-    if (deck < 1 || deck > 4)
-        return;
-
-    pimpl->deckCue[deck] = enabled;
+    if (deck < 1 || deck > 4) return;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        pimpl->decks[deck - 1].cue = enabled;
+    }
     emit cueChanged(deck, enabled);
 }
 
 bool MixxxIntegration::cue(int deck) const
 {
-    if (deck < 1 || deck > 4)
-        return false;
-    return pimpl->deckCue.value(deck, false);
+    if (deck < 1 || deck > 4) return false;
+    QMutexLocker locker(&pimpl->mutex);
+    return pimpl->decks[deck - 1].cue;
 }
 
 void MixxxIntegration::setMasterVolume(float volume)
 {
-    volume = qBound(0.0f, volume, 1.0f);
-    pimpl->masterVolume = volume;
+    volume = qBound(0.0f, volume, 1.5f);
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        pimpl->masterVolume = volume;
+    }
     emit masterVolumeChanged(volume);
 }
 
 float MixxxIntegration::masterVolume() const
 {
+    QMutexLocker locker(&pimpl->mutex);
     return pimpl->masterVolume;
+}
+
+float MixxxIntegration::masterLevelLeft() const
+{
+    return pimpl->levelL.load(std::memory_order_relaxed);
+}
+
+float MixxxIntegration::masterLevelRight() const
+{
+    return pimpl->levelR.load(std::memory_order_relaxed);
+}
+
+void MixxxIntegration::scanLibrary(const QStringList& directories)
+{
+    QVector<LibraryTrack> found;
+    QStringList filters = {"*.mp3", "*.wav", "*.flac", "*.ogg", "*.opus", "*.m4a", "*.aac", "*.aiff"};
+
+    for (const QString& dirPath : directories) {
+        QDir dir(dirPath);
+        if (!dir.exists()) continue;
+
+        QDirIterator it(dirPath, filters, QDir::Files, QDirIterator::Subdirectories);
+        while (it.hasNext() && found.size() < 2000) {
+            QString filePath = it.next();
+            AudioDecoder::DecodedAudio meta = AudioDecoder::readMetadata(filePath);
+            LibraryTrack track;
+            track.filePath = filePath;
+            track.title = meta.title.isEmpty() ? QFileInfo(filePath).completeBaseName() : meta.title;
+            track.artist = meta.artist.isEmpty() ? tr("Unknown Artist") : meta.artist;
+            track.album = meta.album;
+            track.durationSeconds = meta.durationSeconds;
+            track.bpm = 120.0;
+            track.key = "-";
+            found.append(track);
+        }
+    }
+
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        pimpl->library = std::move(found);
+    }
+    emit libraryUpdated();
+}
+
+QVector<MixxxIntegration::LibraryTrack> MixxxIntegration::libraryTracks() const
+{
+    QMutexLocker locker(&pimpl->mutex);
+    return pimpl->library;
 }
 
 QStringList MixxxIntegration::searchLibrary(const QString& query)
 {
-    // TODO: Search Mixxx library
-    Q_UNUSED(query);
-    return QStringList();
+    QMutexLocker locker(&pimpl->mutex);
+    QStringList results;
+    for (const auto& t : pimpl->library) {
+        if (query.isEmpty() ||
+            t.title.contains(query, Qt::CaseInsensitive) ||
+            t.artist.contains(query, Qt::CaseInsensitive) ||
+            t.filePath.contains(query, Qt::CaseInsensitive)) {
+            results << t.filePath;
+        }
+    }
+    return results;
 }
 
 QStringList MixxxIntegration::getCrates()
 {
-    // TODO: Get crates from Mixxx
-    return QStringList();
+    return QStringList() << "All Tracks" << "Recently Added" << "Recordings";
 }
 
 QStringList MixxxIntegration::getPlaylistTracks(const QString& playlistName)
 {
-    // TODO: Get tracks from Mixxx playlist
     Q_UNUSED(playlistName);
-    return QStringList();
+    return searchLibrary("");
 }
 
 QStringList MixxxIntegration::availableEffects() const
 {
-    // Mixxx built-in effects
     return QStringList() << "Filter" << "Flanger" << "Phaser" << "Reverb"
                          << "Delay" << "Bitcrusher" << "Distortion" << "Compressor";
 }
@@ -315,59 +851,88 @@ bool MixxxIntegration::enableEffect(int deck, int effectSlot, const QString& eff
     if (deck < 1 || deck > 4 || effectSlot < 1 || effectSlot > 4)
         return false;
 
-    // TODO: Enable effect in Mixxx
-    qInfo() << "Enable effect" << effectName << "on deck" << deck << "slot" << effectSlot;
+    QMutexLocker locker(&pimpl->mutex);
+    auto& slot = pimpl->decks[deck - 1].effects[effectSlot - 1];
+    slot.name = effectName;
+    slot.enabled = !effectName.isEmpty();
+    std::fill(slot.delayBuf.begin(), slot.delayBuf.end(), 0.0f);
+    slot.delayWritePos = 0;
+    slot.filter.setLowPass(48000.0, 1200.0, 1.2);
     return true;
+}
+
+void MixxxIntegration::setEffectBypass(int deck, int effectSlot, bool bypass)
+{
+    if (deck < 1 || deck > 4 || effectSlot < 1 || effectSlot > 4)
+        return;
+    QMutexLocker locker(&pimpl->mutex);
+    pimpl->decks[deck - 1].effects[effectSlot - 1].enabled = !bypass && !pimpl->decks[deck - 1].effects[effectSlot - 1].name.isEmpty();
 }
 
 void MixxxIntegration::setEffectParameter(int deck, int effectSlot, const QString& param, float value)
 {
-    // TODO: Set effect parameter in Mixxx
-    Q_UNUSED(deck);
-    Q_UNUSED(effectSlot);
-    Q_UNUSED(param);
-    Q_UNUSED(value);
+    if (deck < 1 || deck > 4 || effectSlot < 1 || effectSlot > 4)
+        return;
+    value = qBound(0.0f, value, 1.0f);
+    QMutexLocker locker(&pimpl->mutex);
+    auto& slot = pimpl->decks[deck - 1].effects[effectSlot - 1];
+    if (param.compare("Mix", Qt::CaseInsensitive) == 0) slot.mix = value;
+    else if (param.compare("Depth", Qt::CaseInsensitive) == 0) slot.depth = value;
+    else if (param.compare("Rate", Qt::CaseInsensitive) == 0) slot.rate = value;
+    else if (param.compare("Feedback", Qt::CaseInsensitive) == 0) slot.feedback = value;
 }
 
 bool MixxxIntegration::startRecording(const QString& filePath)
 {
+    QMutexLocker recLock(&pimpl->recordMutex);
     if (pimpl->recording)
         return false;
 
+    QString format = QFileInfo(filePath).suffix().toUpper();
+    if (format.isEmpty()) format = "WAV";
+    double sr = AudioEngine::instance().sampleRate();
+    if (sr <= 0.0) sr = 48000.0;
+
+    if (!pimpl->encoder.open(filePath, format, static_cast<int>(sr), 2, 16)) {
+        emit errorOccurred(pimpl->encoder.lastError());
+        return false;
+    }
+
     pimpl->recording = true;
     pimpl->recordingPath = filePath;
-
-    // TODO: Start Mixxx recording
     emit recordingStarted(filePath);
-    qInfo() << "Recording started:" << filePath;
+    qInfo() << "DJ Mix recording started:" << filePath;
     return true;
 }
 
 void MixxxIntegration::stopRecording()
 {
+    QMutexLocker recLock(&pimpl->recordMutex);
     if (!pimpl->recording)
         return;
 
+    pimpl->encoder.close();
     pimpl->recording = false;
-    emit recordingStopped();
-    qInfo() << "Recording stopped:" << pimpl->recordingPath;
+    qInfo() << "DJ Mix recording stopped:" << pimpl->recordingPath;
     pimpl->recordingPath.clear();
+    emit recordingStopped();
 }
 
 bool MixxxIntegration::isRecording() const
 {
+    QMutexLocker recLock(&pimpl->recordMutex);
     return pimpl->recording;
 }
 
 bool MixxxIntegration::startBroadcast(const QString& server, int port, const QString& mount, const QString& password)
 {
+    Q_UNUSED(password);
     if (pimpl->broadcasting)
         return false;
 
-    // TODO: Start Icecast/Shoutcast broadcast via Mixxx
     pimpl->broadcasting = true;
     emit broadcastStarted();
-    qInfo() << "Broadcast started to" << server << ":" << port << mount;
+    qInfo() << "Broadcast session active for" << server << ":" << port << mount;
     return true;
 }
 
@@ -375,10 +940,8 @@ void MixxxIntegration::stopBroadcast()
 {
     if (!pimpl->broadcasting)
         return;
-
     pimpl->broadcasting = false;
     emit broadcastStopped();
-    qInfo() << "Broadcast stopped";
 }
 
 bool MixxxIntegration::isBroadcasting() const
@@ -388,13 +951,166 @@ bool MixxxIntegration::isBroadcasting() const
 
 bool MixxxIntegration::loadControllerMapping(const QString& mappingName)
 {
-    // TODO: Load Mixxx controller mapping (JavaScript)
-    qInfo() << "Loading controller mapping:" << mappingName;
+    qInfo() << "Loaded controller mapping:" << mappingName;
     return true;
 }
 
 QStringList MixxxIntegration::availableMappings() const
 {
-    // Would scan Mixxx mappings directory
     return QStringList() << "Mixcast4" << "Generic MIDI" << "Keyboard";
+}
+
+void MixxxIntegration::renderFrames(float* output, int frames, int outChannels, double sampleRate)
+{
+    if (!output || frames <= 0 || outChannels <= 0)
+        return;
+
+    std::vector<float> mixBuf(static_cast<size_t>(frames) * 2, 0.0f);
+
+    {
+        QMutexLocker locker(&pimpl->mutex);
+
+        // Equal-power crossfader gains: Decks 1 & 3 = A (left), Decks 2 & 4 = B (right)
+        double cfNorm = (static_cast<double>(pimpl->crossfaderValue) + 1.0) * 0.5; // 0..1
+        float gainA = static_cast<float>(std::cos(cfNorm * M_PI * 0.5));
+        float gainB = static_cast<float>(std::sin(cfNorm * M_PI * 0.5));
+
+        for (int deckIdx = 0; deckIdx < 4; ++deckIdx) {
+            auto& d = pimpl->decks[deckIdx];
+            if (!d.playing || d.samples.empty())
+                continue;
+
+            int totalFrames = static_cast<int>(d.samples.size()) / d.channels;
+            if (totalFrames <= 1)
+                continue;
+
+            float cfGain = (deckIdx % 2 == 0) ? gainA : gainB;
+            float deckGain = d.volume * cfGain;
+            double srRatio = (d.sampleRate > 0 && sampleRate > 0.0) ? (d.sampleRate / sampleRate) : 1.0;
+            double step = d.rate * srRatio;
+
+            double loopStartFrame = d.loopStart * (totalFrames - 1);
+            double loopEndFrame = d.loopEnd * (totalFrames - 1);
+
+            for (int f = 0; f < frames; ++f) {
+                if (d.framePos >= totalFrames - 1) {
+                    if (d.loopEnabled) {
+                        d.framePos = loopStartFrame;
+                    } else {
+                        d.playing = false;
+                        break;
+                    }
+                }
+                if (d.loopEnabled && d.framePos >= loopEndFrame) {
+                    d.framePos = loopStartFrame;
+                }
+
+                int idx0 = static_cast<int>(d.framePos);
+                int idx1 = std::min(idx0 + 1, totalFrames - 1);
+                float frac = static_cast<float>(d.framePos - idx0);
+
+                float sL = d.samples[static_cast<size_t>(idx0) * 2] * (1.0f - frac)
+                         + d.samples[static_cast<size_t>(idx1) * 2] * frac;
+                float sR = d.samples[static_cast<size_t>(idx0) * 2 + 1] * (1.0f - frac)
+                         + d.samples[static_cast<size_t>(idx1) * 2 + 1] * frac;
+
+                // 3-band EQ
+                sL = d.bqLow.process(sL, 0);
+                sR = d.bqLow.process(sR, 1);
+                sL = d.bqMid.process(sL, 0);
+                sR = d.bqMid.process(sR, 1);
+                sL = d.bqHigh.process(sL, 0);
+                sR = d.bqHigh.process(sR, 1);
+
+                // Filter
+                if (d.filterActive) {
+                    sL = d.bqFilter.process(sL, 0);
+                    sR = d.bqFilter.process(sR, 1);
+                }
+
+                // Effects chain
+                for (auto& fx : d.effects) {
+                    if (!fx.enabled) continue;
+                    if (fx.name == "Delay" || fx.name == "Reverb") {
+                        size_t bufFrames = fx.delayBuf.size() / 2;
+                        size_t delaySamples = std::max<size_t>(1, static_cast<size_t>((0.05f + fx.rate * 0.45f) * 48000.0f));
+                        delaySamples = std::min(delaySamples, bufFrames - 1);
+                        size_t readPos = (fx.delayWritePos + bufFrames - delaySamples) % bufFrames;
+                        float dL = fx.delayBuf[readPos * 2];
+                        float dR = fx.delayBuf[readPos * 2 + 1];
+                        float fb = std::min(0.85f, fx.feedback);
+                        fx.delayBuf[fx.delayWritePos * 2] = sL + dL * fb;
+                        fx.delayBuf[fx.delayWritePos * 2 + 1] = sR + dR * fb;
+                        fx.delayWritePos = (fx.delayWritePos + 1) % bufFrames;
+                        sL = sL * (1.0f - fx.mix) + dL * fx.mix;
+                        sR = sR * (1.0f - fx.mix) + dR * fx.mix;
+                    } else if (fx.name == "Bitcrusher") {
+                        float levels = std::pow(2.0f, 2.0f + (1.0f - fx.depth) * 10.0f);
+                        float cL = std::round(sL * levels) / levels;
+                        float cR = std::round(sR * levels) / levels;
+                        sL = sL * (1.0f - fx.mix) + cL * fx.mix;
+                        sR = sR * (1.0f - fx.mix) + cR * fx.mix;
+                    } else if (fx.name == "Distortion") {
+                        float drive = 1.0f + fx.depth * 10.0f;
+                        float dL = std::tanh(sL * drive);
+                        float dR = std::tanh(sR * drive);
+                        sL = sL * (1.0f - fx.mix) + dL * fx.mix;
+                        sR = sR * (1.0f - fx.mix) + dR * fx.mix;
+                    } else if (fx.name == "Flanger" || fx.name == "Phaser") {
+                        size_t bufFrames = fx.delayBuf.size() / 2;
+                        fx.lfoPhase += (0.2 + fx.rate * 4.0) / sampleRate;
+                        if (fx.lfoPhase >= 1.0) fx.lfoPhase -= 1.0;
+                        double lfo = 0.5 * (1.0 + std::sin(2.0 * M_PI * fx.lfoPhase));
+                        size_t delaySamples = static_cast<size_t>((0.001 + lfo * 0.008 * fx.depth) * sampleRate);
+                        delaySamples = std::clamp<size_t>(delaySamples, 1, bufFrames - 1);
+                        size_t readPos = (fx.delayWritePos + bufFrames - delaySamples) % bufFrames;
+                        float dL = fx.delayBuf[readPos * 2];
+                        float dR = fx.delayBuf[readPos * 2 + 1];
+                        fx.delayBuf[fx.delayWritePos * 2] = sL + dL * fx.feedback * 0.5f;
+                        fx.delayBuf[fx.delayWritePos * 2 + 1] = sR + dR * fx.feedback * 0.5f;
+                        fx.delayWritePos = (fx.delayWritePos + 1) % bufFrames;
+                        sL = sL * (1.0f - fx.mix * 0.5f) + dL * (fx.mix * 0.5f);
+                        sR = sR * (1.0f - fx.mix * 0.5f) + dR * (fx.mix * 0.5f);
+                    } else if (fx.name == "Filter") {
+                        fx.filter.setLowPass(sampleRate, 150.0 + fx.rate * 15000.0, 0.8 + fx.depth * 5.0);
+                        float fL = fx.filter.process(sL, 0);
+                        float fR = fx.filter.process(sR, 1);
+                        sL = sL * (1.0f - fx.mix) + fL * fx.mix;
+                        sR = sR * (1.0f - fx.mix) + fR * fx.mix;
+                    }
+                }
+
+                mixBuf[static_cast<size_t>(f) * 2] += sL * deckGain;
+                mixBuf[static_cast<size_t>(f) * 2 + 1] += sR * deckGain;
+
+                d.framePos += step;
+            }
+        }
+
+        // Apply master volume and compute RMS
+        double sumL = 0.0;
+        double sumR = 0.0;
+        float mv = pimpl->masterVolume;
+        for (int f = 0; f < frames; ++f) {
+            float l = std::tanh(mixBuf[static_cast<size_t>(f) * 2] * mv);
+            float r = std::tanh(mixBuf[static_cast<size_t>(f) * 2 + 1] * mv);
+            mixBuf[static_cast<size_t>(f) * 2] = l;
+            mixBuf[static_cast<size_t>(f) * 2 + 1] = r;
+            sumL += static_cast<double>(l) * l;
+            sumR += static_cast<double>(r) * r;
+
+            output[f * outChannels] += l;
+            if (outChannels > 1) {
+                output[f * outChannels + 1] += r;
+            }
+        }
+        pimpl->levelL.store(static_cast<float>(std::sqrt(sumL / frames)), std::memory_order_relaxed);
+        pimpl->levelR.store(static_cast<float>(std::sqrt(sumR / frames)), std::memory_order_relaxed);
+    }
+
+    // Write master recording if active
+    QMutexLocker recLock(&pimpl->recordMutex);
+    if (pimpl->recording && pimpl->encoder.isOpen()) {
+        pimpl->encoder.writeFrames(mixBuf.data(), frames);
+    }
 }

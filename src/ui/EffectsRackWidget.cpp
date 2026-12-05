@@ -1,13 +1,14 @@
 #include "EffectsRackWidget.h"
-#include <QVBoxLayout>
-#include <QHBoxLayout>
-#include <QGroupBox>
 #include <QComboBox>
-#include <QSlider>
+#include <QGroupBox>
+#include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
 #include <QScrollArea>
-#include <QDebug>
+#include <QSlider>
+#include <QVBoxLayout>
+#include <QVariant>
+#include <memory>
 
 EffectsRackWidget::EffectsRackWidget(QWidget* parent)
     : QWidget(parent)
@@ -22,7 +23,7 @@ void EffectsRackWidget::setupUi()
     auto* mainLayout = new QVBoxLayout(this);
     mainLayout->setContentsMargins(0, 0, 0, 0);
 
-    QLabel* label = new QLabel(tr("Effects Rack"));
+    QLabel* label = new QLabel(tr("Recording Effects Rack"));
     label->setStyleSheet("font-weight: bold; font-size: 13px; padding: 4px;");
     mainLayout->addWidget(label);
 
@@ -34,60 +35,111 @@ void EffectsRackWidget::setupUi()
     auto* container = new QWidget();
     m_layout = new QVBoxLayout(container);
     m_layout->setContentsMargins(4, 4, 4, 4);
-    m_layout->setSpacing(4);
+    m_layout->setSpacing(6);
     m_layout->addStretch();
 
     scrollArea->setWidget(container);
     mainLayout->addWidget(scrollArea, 1);
 
-    // Add button
     QPushButton* addBtn = new QPushButton(tr("+ Add Effect Slot"));
-    addBtn->setStyleSheet("QPushButton { background: #2a2a2a; border: 1px solid #444; color: #fff; padding: 8px; border-radius: 4px; }"
-                          "QPushButton:hover { background: #3a3a3a; }");
-    connect(addBtn, &QPushButton::clicked, this, [this]() { addEffectSlot(-1); });
+    connect(addBtn, &QPushButton::clicked, this, [this]() { addEffectSlot(0); });
     mainLayout->addWidget(addBtn);
+
+    addEffectSlot(0);
 }
 
 void EffectsRackWidget::addEffectSlot(int track)
 {
-    int newTrack = track >= 0 ? track : 0; // Default to track 0 (master)
+    int newTrack = track >= 0 ? track : 0;
     int slot = m_trackSlots[newTrack].size() + 1;
     createEffectSlot(newTrack, slot);
 }
 
+void EffectsRackWidget::rebuildParameterUi(QWidget* paramArea, const QString& effectId, QMap<QString, QVariant>* paramsOut)
+{
+    if (!paramArea || !paramsOut) return;
+    if (QLayout* old = paramArea->layout()) {
+        QLayoutItem* item;
+        while ((item = old->takeAt(0)) != nullptr) {
+            delete item->widget();
+            delete item;
+        }
+        delete old;
+    }
+    paramsOut->clear();
+
+    auto* v = new QVBoxLayout(paramArea);
+    v->setContentsMargins(0, 0, 0, 0);
+    v->setSpacing(4);
+
+    auto addSlider = [&](const QString& label, const QString& key, int min, int max, int def, double scale) {
+        auto* row = new QHBoxLayout();
+        auto* lbl = new QLabel(label, paramArea);
+        lbl->setFixedWidth(72);
+        lbl->setStyleSheet("font-size: 11px; color: #ccc;");
+        auto* valLbl = new QLabel(QString::number(def * scale, 'f', 2), paramArea);
+        valLbl->setFixedWidth(44);
+        valLbl->setStyleSheet("font-size: 10px; color: #aaa;");
+
+        auto* slider = new QSlider(Qt::Horizontal, paramArea);
+        slider->setRange(min, max);
+        slider->setValue(def);
+        (*paramsOut)[key] = def * scale;
+        connect(slider, &QSlider::valueChanged, paramArea, [paramsOut, key, scale, valLbl](int val) {
+            double scaled = val * scale;
+            (*paramsOut)[key] = scaled;
+            valLbl->setText(QString::number(scaled, 'f', 2));
+        });
+        row->addWidget(lbl);
+        row->addWidget(slider, 1);
+        row->addWidget(valLbl);
+        v->addLayout(row);
+    };
+
+    if (effectId == "Normalize") {
+        addSlider("Target", "target", 10, 100, 95, 0.01);
+    } else if (effectId == "Amplify") {
+        addSlider("Gain", "gain", 10, 300, 150, 0.01);
+    } else if (effectId == "Low Pass Filter") {
+        addSlider("Cutoff Hz", "frequency", 80, 16000, 1200, 1.0);
+    } else if (effectId == "High Pass Filter") {
+        addSlider("Cutoff Hz", "frequency", 40, 4000, 200, 1.0);
+    } else if (effectId == "Delay" || effectId == "Reverb") {
+        addSlider("Delay s", "delaySec", 2, 100, effectId == "Delay" ? 25 : 6, 0.01);
+        addSlider("Feedback", "feedback", 0, 85, 35, 0.01);
+        addSlider("Mix", "mix", 0, 100, 40, 0.01);
+    } else if (effectId == "Compressor") {
+        addSlider("Thresh", "threshold", 5, 95, 40, 0.01);
+        addSlider("Ratio", "ratio", 10, 120, 40, 0.1);
+    } else if (effectId == "Distortion") {
+        addSlider("Drive", "drive", 10, 150, 40, 0.1);
+    } else if (effectId == "Bitcrusher") {
+        addSlider("Bits", "bits", 2, 12, 6, 1.0);
+    } else if (effectId == "Noise Reduction") {
+        addSlider("Thresh", "threshold", 1, 20, 2, 0.01);
+    } else {
+        auto* info = new QLabel(tr("Select an effect above to configure and apply."), paramArea);
+        info->setWordWrap(true);
+        info->setStyleSheet("color: #888; font-size: 11px;");
+        v->addWidget(info);
+    }
+}
+
 void EffectsRackWidget::createEffectSlot(int track, int slot)
 {
-    auto* group = new QGroupBox(tr("Track %1 - Slot %2").arg(track + 1).arg(slot));
-    group->setCheckable(true);
-    group->setChecked(true);
-    connect(group, &QGroupBox::toggled, this, [this, track, slot](bool checked) {
-        emit effectBypassed(track, slot, !checked);
-    });
-
+    auto* group = new QGroupBox(tr("Effect Slot %1").arg(slot));
     auto* vLayout = new QVBoxLayout(group);
+    auto params = std::make_shared<QMap<QString, QVariant>>();
 
-    // Effect selector + remove button
     auto* hLayout = new QHBoxLayout();
     QComboBox* combo = new QComboBox();
-    combo->addItem(tr("Select Effect"), "");
-    combo->addItem("Equalizer (10-band)", "eq10");
-    combo->addItem("Compressor", "compressor");
-    combo->addItem("Limiter", "limiter");
-    combo->addItem("Gate/Expander", "gate");
-    combo->addItem("Reverb", "reverb");
-    combo->addItem("Delay", "delay");
-    combo->addItem("Chorus", "chorus");
-    combo->addItem("Flanger", "flanger");
-    combo->addItem("Phaser", "phaser");
-    combo->addItem("Filter (HP/LP/BP)", "filter");
-    combo->addItem("Distortion", "distortion");
-    combo->addItem("Pitch Shift", "pitchshift");
-    connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, track, slot, combo](int idx) {
-        QString effectId = combo->itemData(idx).toString();
-        if (!effectId.isEmpty()) {
-            emit effectAdded(track, slot, effectId);
-        }
-    });
+    combo->addItem(tr("Select Effect..."), "");
+    for (const QString& fx : QStringList{"Normalize", "Amplify", "Fade In", "Fade Out",
+                                         "Low Pass Filter", "High Pass Filter",
+                                         "Delay", "Reverb", "Compressor",
+                                         "Distortion", "Bitcrusher", "Noise Reduction"}) {
+        combo->addItem(fx, fx);
+    }
     hLayout->addWidget(combo, 1);
 
     QPushButton* removeBtn = new QPushButton("×");
@@ -99,27 +151,32 @@ void EffectsRackWidget::createEffectSlot(int track, int slot)
         group->deleteLater();
     });
     hLayout->addWidget(removeBtn);
-
     vLayout->addLayout(hLayout);
 
-    // Parameter area (placeholder - would be populated dynamically based on effect type)
     auto* paramArea = new QWidget();
-    auto* paramLayout = new QHBoxLayout(paramArea);
-    paramLayout->setContentsMargins(0, 0, 0, 0);
-
-    QLabel* paramLabel = new QLabel(tr("No effect selected"));
-    paramLabel->setStyleSheet("color: #888; font-size: 11px;");
-    paramLayout->addWidget(paramLabel);
-    paramLayout->addStretch();
-
+    rebuildParameterUi(paramArea, "", params.get());
     vLayout->addWidget(paramArea);
 
-    // Store reference for parameter updates
-    group->setProperty("track", track);
-    group->setProperty("slot", slot);
-    group->setProperty("combo", QVariant::fromValue(combo));
-    group->setProperty("paramArea", QVariant::fromValue(paramArea));
+    auto* applyBtn = new QPushButton(tr("Apply to Selected Track"), group);
+    applyBtn->setEnabled(false);
+    vLayout->addWidget(applyBtn);
+
+    connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, track, slot, combo, paramArea, params, applyBtn](int idx) {
+        QString effectName = combo->itemData(idx).toString();
+        rebuildParameterUi(paramArea, effectName, params.get());
+        applyBtn->setEnabled(!effectName.isEmpty());
+        if (!effectName.isEmpty()) {
+            emit effectAdded(track, slot, effectName);
+        }
+    });
+
+    connect(applyBtn, &QPushButton::clicked, this, [this, track, combo, params]() {
+        QString effectName = combo->currentData().toString();
+        if (!effectName.isEmpty()) {
+            emit effectApplied(track, effectName, *params);
+        }
+    });
 
     m_trackSlots[track].append(group);
-    m_layout->insertWidget(m_layout->count() - 1, group); // Before stretch
+    m_layout->insertWidget(m_layout->count() - 1, group);
 }

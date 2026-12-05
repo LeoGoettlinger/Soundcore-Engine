@@ -1,0 +1,196 @@
+name: Build & Package
+
+on:
+  push:
+    branches:
+      - main
+      - 'arena/**'
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-deb:
+    name: Build & Package (.deb)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            cmake \
+            ninja-build \
+            pkg-config \
+            qt6-base-dev \
+            qt6-multimedia-dev \
+            libqt6sql6-sqlite \
+            portaudio19-dev \
+            libusb-1.0-0-dev \
+            libhidapi-dev \
+            libavformat-dev \
+            libavcodec-dev \
+            libavutil-dev \
+            libswresample-dev \
+            libsqlite3-dev \
+            libsoxr-dev \
+            libjack-jackd2-dev \
+            xvfb
+
+      - name: Configure CMake
+        run: |
+          if ! cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr > cmake_configure.log 2>&1; then
+            cat cmake_configure.log
+            LOG_TAIL=$(tail -n 25 cmake_configure.log)
+            LOG_TAIL="${LOG_TAIL//'%'/'%25'}"
+            LOG_TAIL="${LOG_TAIL//$'\n'/'%0A'}"
+            LOG_TAIL="${LOG_TAIL//$'\r'/''}"
+            echo "::error title=CMake Configure Failed::$LOG_TAIL"
+            exit 1
+          fi
+          cat cmake_configure.log
+
+      - name: Build
+        run: |
+          if ! cmake --build build --parallel "$(nproc)" > cmake_build.log 2>&1; then
+            cat cmake_build.log
+            LOG_TAIL=$(tail -n 25 cmake_build.log)
+            LOG_TAIL="${LOG_TAIL//'%'/'%25'}"
+            LOG_TAIL="${LOG_TAIL//$'\n'/'%0A'}"
+            LOG_TAIL="${LOG_TAIL//$'\r'/''}"
+            echo "::error title=Build Failed::$LOG_TAIL"
+            exit 1
+          fi
+          cat cmake_build.log
+
+      - name: Run unit tests
+        run: |
+          QT_QPA_PLATFORM=offscreen ctest --test-dir build --output-on-failure
+
+      - name: Create .deb package
+        run: |
+          cd build
+          cpack -G DEB
+          ls -lh *.deb
+          dpkg-deb --info *.deb
+          dpkg-deb --contents *.deb
+
+      - name: Test .deb installation & launch smoke test
+        run: |
+          sudo apt-get install -y ./build/*.deb
+          which SoundcoreEngine
+          set +e
+          timeout 5s xvfb-run -a SoundcoreEngine
+          rc=$?
+          set -e
+          echo "Smoke test exit code: $rc"
+          # 124 means timeout expired while running cleanly (did not crash)
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then
+            echo "SoundcoreEngine exited unexpectedly with code $rc"
+            exit "$rc"
+          fi
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: soundcore-engine-deb
+          path: build/*.deb
+          if-no-files-found: error
+
+  build-flatpak:
+    name: Build & Package (.flatpak)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Flatpak & flatpak-builder
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder
+
+      - name: Setup Flathub & KDE 6.7 SDK
+        run: |
+          flatpak remote-add --if-not-exists --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install -y --user --noninteractive flathub \
+            org.kde.Platform//6.7 \
+            org.kde.Sdk//6.7
+
+      - name: Build Flatpak
+        run: |
+          if ! flatpak-builder --user --disable-rofiles-fuse --force-clean \
+            --repo=flatpak-repo build-flatpak \
+            packaging/flatpak/io.github.leogoettlinger.SoundcoreEngine.yml > flatpak_build.log 2>&1; then
+            cat flatpak_build.log
+            LOG_TAIL=$(tail -n 25 flatpak_build.log)
+            LOG_TAIL="${LOG_TAIL//'%'/'%25'}"
+            LOG_TAIL="${LOG_TAIL//$'\n'/'%0A'}"
+            LOG_TAIL="${LOG_TAIL//$'\r'/''}"
+            echo "::error title=Flatpak Build Failed::$LOG_TAIL"
+            exit 1
+          fi
+          cat flatpak_build.log
+
+      - name: Create .flatpak bundle
+        run: |
+          flatpak build-bundle flatpak-repo SoundcoreEngine-x86_64.flatpak \
+            io.github.leogoettlinger.SoundcoreEngine
+          ls -lh SoundcoreEngine-x86_64.flatpak
+
+      - name: Upload .flatpak artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: soundcore-engine-flatpak
+          path: SoundcoreEngine-x86_64.flatpak
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-deb, build-flatpak]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download .deb artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: soundcore-engine-deb
+          path: release-assets
+
+      - name: Download .flatpak artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: soundcore-engine-flatpak
+          path: release-assets
+
+      - name: List release assets
+        run: ls -lh release-assets
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "Soundcore Engine $TAG" \
+              --generate-notes
+          fi

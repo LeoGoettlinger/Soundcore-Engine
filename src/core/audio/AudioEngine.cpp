@@ -3,17 +3,31 @@
 #include "RingBuffer.h"
 #include "SampleRateConverter.h"
 #include <QDebug>
-#include <QThread>
+#include <QMetaObject>
 #include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <vector>
 
 struct AudioEngine::Impl {
     QVector<AudioDevice> inputDevices;
     QVector<AudioDevice> outputDevices;
+    QString currentInputId;
+    QString currentOutputId;
     QMap<int, AudioClient> clients;
+    QMap<int, AudioCallback> callbacks;
     QMutex clientsMutex;
+    int nextCallbackId = 1;
+    std::vector<float> scratchBuffer;
     RingBuffer* mixBuffer = nullptr;
     SampleRateConverter* src = nullptr;
-    bool running = false;
+    bool initialized = false;
+    std::atomic<bool> running{false};
+    std::atomic<float> rmsLeft{0.0f};
+    std::atomic<float> rmsRight{0.0f};
+    std::atomic<int> testToneSamplesLeft{0};
+    std::atomic<double> testToneFreq{440.0};
+    double testTonePhase = 0.0;
 };
 
 AudioEngine& AudioEngine::instance()
@@ -24,6 +38,8 @@ AudioEngine& AudioEngine::instance()
 
 AudioEngine::AudioEngine() : pimpl(std::make_unique<Impl>())
 {
+    m_inputParams.device = paNoDevice;
+    m_outputParams.device = paNoDevice;
 }
 
 AudioEngine::~AudioEngine()
@@ -33,6 +49,9 @@ AudioEngine::~AudioEngine()
 
 bool AudioEngine::initialize(Backend backend)
 {
+    if (pimpl->initialized)
+        return true;
+
     m_backend = backend;
 
     PaError err = Pa_Initialize();
@@ -41,18 +60,25 @@ bool AudioEngine::initialize(Backend backend)
         return false;
     }
 
-    // Enumerate devices
+    pimpl->initialized = true;
+    pimpl->inputDevices.clear();
+    pimpl->outputDevices.clear();
+
+    int defaultIn = Pa_GetDefaultInputDevice();
+    int defaultOut = Pa_GetDefaultOutputDevice();
+
     int numDevices = Pa_GetDeviceCount();
     for (int i = 0; i < numDevices; ++i) {
         const PaDeviceInfo* info = Pa_GetDeviceInfo(i);
+        if (!info) continue;
         AudioDevice device;
         device.id = QString("pa_%1").arg(i);
         device.name = QString::fromUtf8(info->name);
         device.maxInputChannels = info->maxInputChannels;
         device.maxOutputChannels = info->maxOutputChannels;
         device.defaultSampleRate = info->defaultSampleRate;
-        device.isDefaultInput = (i == Pa_GetDefaultInputDevice());
-        device.isDefaultOutput = (i == Pa_GetDefaultOutputDevice());
+        device.isDefaultInput = (i == defaultIn);
+        device.isDefaultOutput = (i == defaultOut);
 
         if (device.maxInputChannels > 0)
             pimpl->inputDevices.append(device);
@@ -60,7 +86,7 @@ bool AudioEngine::initialize(Backend backend)
             pimpl->outputDevices.append(device);
     }
 
-    // Default to Mixcast 4 if available
+    // Prefer Mixcast 4 if connected, otherwise default devices
     for (const auto& dev : pimpl->inputDevices) {
         if (dev.name.contains("Mixcast", Qt::CaseInsensitive) ||
             dev.name.contains("TASCAM", Qt::CaseInsensitive)) {
@@ -68,6 +94,12 @@ bool AudioEngine::initialize(Backend backend)
             break;
         }
     }
+    if (m_inputParams.device == paNoDevice && defaultIn != paNoDevice) {
+        setInputDevice(QString("pa_%1").arg(defaultIn));
+    } else if (m_inputParams.device == paNoDevice && !pimpl->inputDevices.isEmpty()) {
+        setInputDevice(pimpl->inputDevices.first().id);
+    }
+
     for (const auto& dev : pimpl->outputDevices) {
         if (dev.name.contains("Mixcast", Qt::CaseInsensitive) ||
             dev.name.contains("TASCAM", Qt::CaseInsensitive)) {
@@ -75,19 +107,33 @@ bool AudioEngine::initialize(Backend backend)
             break;
         }
     }
+    if (m_outputParams.device == paNoDevice && defaultOut != paNoDevice) {
+        setOutputDevice(QString("pa_%1").arg(defaultOut));
+    } else if (m_outputParams.device == paNoDevice && !pimpl->outputDevices.isEmpty()) {
+        setOutputDevice(pimpl->outputDevices.first().id);
+    }
 
-    // Create mix buffer (stereo, 48kHz, 1 second)
     pimpl->mixBuffer = new RingBuffer(2, 48000);
+    pimpl->scratchBuffer.resize(4096 * 2, 0.0f);
 
     qInfo() << "AudioEngine initialized with" << pimpl->inputDevices.size() << "input devices,"
             << pimpl->outputDevices.size() << "output devices";
 
     emit deviceListChanged();
+
+    // Start PortAudio stream if at least an output or input device exists
+    if (m_outputParams.device != paNoDevice || m_inputParams.device != paNoDevice) {
+        startProcessing();
+    }
+
     return true;
 }
 
 void AudioEngine::shutdown()
 {
+    if (!pimpl->initialized)
+        return;
+
     stopProcessing();
 
     if (m_stream) {
@@ -96,6 +142,7 @@ void AudioEngine::shutdown()
     }
 
     Pa_Terminate();
+    pimpl->initialized = false;
 
     delete pimpl->mixBuffer;
     pimpl->mixBuffer = nullptr;
@@ -115,25 +162,52 @@ QVector<AudioDevice> AudioEngine::getOutputDevices() const
     return pimpl->outputDevices;
 }
 
+QString AudioEngine::currentInputDeviceId() const
+{
+    return pimpl->currentInputId;
+}
+
+QString AudioEngine::currentOutputDeviceId() const
+{
+    return pimpl->currentOutputId;
+}
+
 bool AudioEngine::setInputDevice(const QString& deviceId)
 {
+    if (deviceId.isEmpty())
+        return false;
+
     bool found = false;
     for (const auto& dev : pimpl->inputDevices) {
         if (dev.id == deviceId) {
-            // Find PortAudio device index by name
-            int numDevices = Pa_GetDeviceCount();
-            for (int i = 0; i < numDevices; ++i) {
-                const PaDeviceInfo* info = Pa_GetDeviceInfo(i);
-                if (info && QString::fromUtf8(info->name) == dev.name) {
-                    m_inputParams.device = i;
-                    break;
+            bool okIdx = false;
+            PaDeviceIndex matchedIdx = paNoDevice;
+            if (deviceId.startsWith("pa_")) {
+                int parsed = deviceId.mid(3).toInt(&okIdx);
+                if (okIdx && parsed >= 0 && parsed < Pa_GetDeviceCount()) {
+                    matchedIdx = parsed;
                 }
             }
-            m_inputParams.channelCount = std::min(dev.maxInputChannels, 14);
-            m_inputParams.sampleFormat = paFloat32;
-            m_inputParams.suggestedLatency = Pa_GetDeviceInfo(m_inputParams.device)->defaultLowInputLatency;
-            m_inputParams.hostApiSpecificStreamInfo = nullptr;
-            found = true;
+            if (matchedIdx == paNoDevice) {
+                int numDevices = Pa_GetDeviceCount();
+                for (int i = 0; i < numDevices; ++i) {
+                    const PaDeviceInfo* info = Pa_GetDeviceInfo(i);
+                    if (info && QString::fromUtf8(info->name) == dev.name) {
+                        matchedIdx = i;
+                        break;
+                    }
+                }
+            }
+            const PaDeviceInfo* matchedInfo = (matchedIdx != paNoDevice) ? Pa_GetDeviceInfo(matchedIdx) : nullptr;
+            if (matchedInfo && matchedInfo->maxInputChannels > 0) {
+                m_inputParams.device = matchedIdx;
+                m_inputParams.channelCount = std::min(matchedInfo->maxInputChannels, 14);
+                m_inputParams.sampleFormat = paFloat32;
+                m_inputParams.suggestedLatency = matchedInfo->defaultLowInputLatency;
+                m_inputParams.hostApiSpecificStreamInfo = nullptr;
+                pimpl->currentInputId = dev.id;
+                found = true;
+            }
             break;
         }
     }
@@ -145,22 +219,40 @@ bool AudioEngine::setInputDevice(const QString& deviceId)
 
 bool AudioEngine::setOutputDevice(const QString& deviceId)
 {
+    if (deviceId.isEmpty())
+        return false;
+
     bool found = false;
     for (const auto& dev : pimpl->outputDevices) {
         if (dev.id == deviceId) {
-            int numDevices = Pa_GetDeviceCount();
-            for (int i = 0; i < numDevices; ++i) {
-                const PaDeviceInfo* info = Pa_GetDeviceInfo(i);
-                if (info && QString::fromUtf8(info->name) == dev.name) {
-                    m_outputParams.device = i;
-                    break;
+            bool okIdx = false;
+            PaDeviceIndex matchedIdx = paNoDevice;
+            if (deviceId.startsWith("pa_")) {
+                int parsed = deviceId.mid(3).toInt(&okIdx);
+                if (okIdx && parsed >= 0 && parsed < Pa_GetDeviceCount()) {
+                    matchedIdx = parsed;
                 }
             }
-            m_outputParams.channelCount = std::min(dev.maxOutputChannels, 2);
-            m_outputParams.sampleFormat = paFloat32;
-            m_outputParams.suggestedLatency = Pa_GetDeviceInfo(m_outputParams.device)->defaultLowOutputLatency;
-            m_outputParams.hostApiSpecificStreamInfo = nullptr;
-            found = true;
+            if (matchedIdx == paNoDevice) {
+                int numDevices = Pa_GetDeviceCount();
+                for (int i = 0; i < numDevices; ++i) {
+                    const PaDeviceInfo* info = Pa_GetDeviceInfo(i);
+                    if (info && QString::fromUtf8(info->name) == dev.name) {
+                        matchedIdx = i;
+                        break;
+                    }
+                }
+            }
+            const PaDeviceInfo* matchedInfo = (matchedIdx != paNoDevice) ? Pa_GetDeviceInfo(matchedIdx) : nullptr;
+            if (matchedInfo && matchedInfo->maxOutputChannels > 0) {
+                m_outputParams.device = matchedIdx;
+                m_outputParams.channelCount = std::min(matchedInfo->maxOutputChannels, 2);
+                m_outputParams.sampleFormat = paFloat32;
+                m_outputParams.suggestedLatency = matchedInfo->defaultLowOutputLatency;
+                m_outputParams.hostApiSpecificStreamInfo = nullptr;
+                pimpl->currentOutputId = dev.id;
+                found = true;
+            }
             break;
         }
     }
@@ -172,33 +264,37 @@ bool AudioEngine::setOutputDevice(const QString& deviceId)
 
 bool AudioEngine::setSampleRate(double sampleRate)
 {
+    if (sampleRate <= 0.0)
+        return false;
     if (qFuzzyCompare(m_sampleRate, sampleRate))
         return true;
 
     m_sampleRate = sampleRate;
+    emit sampleRateChanged(sampleRate);
     if (m_stream) {
         return restartStream();
     }
-    emit sampleRateChanged(sampleRate);
     return true;
 }
 
 bool AudioEngine::setBufferSize(int frames)
 {
+    if (frames <= 0)
+        return false;
     if (m_bufferSize == frames)
         return true;
 
     m_bufferSize = frames;
+    emit bufferSizeChanged(frames);
     if (m_stream) {
         return restartStream();
     }
-    emit bufferSizeChanged(frames);
     return true;
 }
 
 bool AudioEngine::restartStream()
 {
-    bool wasRunning = pimpl->running;
+    bool wasRunning = pimpl->running.load();
     stopProcessing();
     bool ok = startProcessing();
     if (wasRunning && !ok) {
@@ -212,7 +308,6 @@ int AudioEngine::registerClient(const AudioClient& client)
     QMutexLocker locker(&pimpl->clientsMutex);
     int id = m_nextClientId++;
     pimpl->clients[id] = client;
-    qInfo() << "Registered audio client" << id << "type" << static_cast<int>(client.type);
     return id;
 }
 
@@ -225,121 +320,213 @@ void AudioEngine::unregisterClient(int clientId)
 bool AudioEngine::connectClients(int sourceId, int destId)
 {
     QMutexLocker locker(&pimpl->clientsMutex);
-    if (!pimpl->clients.contains(sourceId) || !pimpl->clients.contains(destId))
-        return false;
-
-    // Connection logic would go here (patchbay)
-    // For now, just log
-    qInfo() << "Connected client" << sourceId << "->" << destId;
-    return true;
+    return pimpl->clients.contains(sourceId) && pimpl->clients.contains(destId);
 }
 
 bool AudioEngine::disconnectClients(int sourceId, int destId)
 {
-    QMutexLocker locker(&pimpl->clientsMutex);
-    qInfo() << "Disconnected client" << sourceId << "->" << destId;
+    Q_UNUSED(sourceId);
+    Q_UNUSED(destId);
     return true;
+}
+
+int AudioEngine::registerAudioCallback(AudioCallback cb)
+{
+    QMutexLocker locker(&pimpl->clientsMutex);
+    int id = pimpl->nextCallbackId++;
+    pimpl->callbacks[id] = std::move(cb);
+    return id;
+}
+
+void AudioEngine::unregisterAudioCallback(int callbackId)
+{
+    QMutexLocker locker(&pimpl->clientsMutex);
+    pimpl->callbacks.remove(callbackId);
 }
 
 bool AudioEngine::startProcessing()
 {
-    if (pimpl->running)
+    if (pimpl->running.load())
         return true;
 
-    if (m_inputParams.device == paNoDevice || m_outputParams.device == paNoDevice) {
-        qWarning() << "No audio devices selected";
+    if (!pimpl->initialized)
+        return false;
+
+    const PaStreamParameters* inPtr = (m_inputParams.device != paNoDevice) ? &m_inputParams : nullptr;
+    const PaStreamParameters* outPtr = (m_outputParams.device != paNoDevice) ? &m_outputParams : nullptr;
+
+    if (!inPtr && !outPtr) {
+        qWarning() << "No audio devices available";
         return false;
     }
 
     PaError err = Pa_OpenStream(&m_stream,
-                                &m_inputParams,
-                                &m_outputParams,
+                                inPtr,
+                                outPtr,
                                 m_sampleRate,
-                                m_bufferSize,
+                                static_cast<unsigned long>(m_bufferSize),
                                 paClipOff,
                                 paCallback,
                                 this);
 
+    // If full-duplex failed (e.g. input/output sample-rate mismatch), fall back to output-only
+    if (err != paNoError && inPtr && outPtr) {
+        qWarning() << "Full-duplex PortAudio open failed (" << Pa_GetErrorText(err)
+                   << "), falling back to output-only stream";
+        m_inputParams.device = paNoDevice;
+        err = Pa_OpenStream(&m_stream,
+                            nullptr,
+                            outPtr,
+                            m_sampleRate,
+                            static_cast<unsigned long>(m_bufferSize),
+                            paClipOff,
+                            paCallback,
+                            this);
+    }
+
     if (err != paNoError) {
-        qCritical() << "Failed to open PortAudio stream:" << Pa_GetErrorText(err);
+        qWarning() << "Failed to open PortAudio stream:" << Pa_GetErrorText(err);
         emit errorOccurred(QString("PortAudio error: %1").arg(Pa_GetErrorText(err)));
         return false;
     }
 
     err = Pa_StartStream(m_stream);
     if (err != paNoError) {
-        qCritical() << "Failed to start PortAudio stream:" << Pa_GetErrorText(err);
+        qWarning() << "Failed to start PortAudio stream:" << Pa_GetErrorText(err);
         Pa_CloseStream(m_stream);
         m_stream = nullptr;
         emit errorOccurred(QString("PortAudio error: %1").arg(Pa_GetErrorText(err)));
         return false;
     }
 
-    pimpl->running = true;
-    qInfo() << "Audio processing started at" << m_sampleRate << "Hz, buffer" << m_bufferSize;
+    pimpl->running.store(true);
+    qInfo() << "Audio processing started at" << m_sampleRate << "Hz, buffer" << m_bufferSize
+            << "inCh:" << (m_inputParams.device != paNoDevice ? m_inputParams.channelCount : 0)
+            << "outCh:" << (m_outputParams.device != paNoDevice ? m_outputParams.channelCount : 0);
     return true;
 }
 
 void AudioEngine::stopProcessing()
 {
-    if (!pimpl->running)
+    if (!pimpl->running.load())
         return;
 
+    pimpl->running.store(false);
+
     if (m_stream) {
-        PaError err = Pa_StopStream(m_stream);
-        if (err != paNoError) {
-            qWarning() << "Pa_StopStream error:" << Pa_GetErrorText(err);
-        }
-        err = Pa_CloseStream(m_stream);
-        if (err != paNoError) {
-            qWarning() << "Pa_CloseStream error:" << Pa_GetErrorText(err);
-        }
+        Pa_StopStream(m_stream);
+        Pa_CloseStream(m_stream);
         m_stream = nullptr;
     }
 
-    pimpl->running = false;
     qInfo() << "Audio processing stopped";
+}
+
+bool AudioEngine::isProcessing() const
+{
+    return pimpl->running.load();
+}
+
+void AudioEngine::playTestTone(int durationMs, double frequencyHz)
+{
+    pimpl->testToneFreq.store(frequencyHz);
+    int samples = static_cast<int>((m_sampleRate * durationMs) / 1000.0);
+    pimpl->testToneSamplesLeft.store(samples);
+}
+
+float AudioEngine::outputRmsLeft() const
+{
+    return pimpl->rmsLeft.load(std::memory_order_relaxed);
+}
+
+float AudioEngine::outputRmsRight() const
+{
+    return pimpl->rmsRight.load(std::memory_order_relaxed);
 }
 
 void AudioEngine::processAudio(const float* input, float* output, unsigned long frames)
 {
-    // Mix all active clients into output
+    const int outChannels = (m_outputParams.device != paNoDevice) ? m_outputParams.channelCount : 0;
+    const int inChannels = (m_inputParams.device != paNoDevice) ? m_inputParams.channelCount : 0;
+
+    if (output && outChannels > 0) {
+        std::fill(output, output + frames * outChannels, 0.0f);
+    }
+
     QMutexLocker locker(&pimpl->clientsMutex);
 
-    // Clear output
-    int outChannels = m_outputParams.channelCount;
-    std::fill(output, output + frames * outChannels, 0.0f);
+    // 1. Run real-time callbacks (DJ + Recording engines)
+    for (auto it = pimpl->callbacks.begin(); it != pimpl->callbacks.end(); ++it) {
+        it.value()(input, inChannels, output, outChannels, static_cast<int>(frames), m_sampleRate);
+    }
 
-    // Process each client
-    for (auto it = pimpl->clients.begin(); it != pimpl->clients.end(); ++it) {
-        AudioClient& client = it.value();
-        if (!client.outputBuffer)
-            continue;
-
-        // Read from client's output buffer
-        int clientChannels = client.channelCount;
-        int readFrames = client.outputBuffer->read(output, frames, clientChannels, outChannels);
-
-        // If client didn't provide enough frames, pad with silence
-        if (readFrames < frames) {
-            // Already zeroed
+    // 2. Mix RingBuffer clients additively
+    if (output && outChannels > 0 && !pimpl->clients.isEmpty()) {
+        size_t needed = static_cast<size_t>(frames) * outChannels;
+        if (pimpl->scratchBuffer.size() < needed) {
+            pimpl->scratchBuffer.resize(needed, 0.0f);
+        }
+        for (auto it = pimpl->clients.begin(); it != pimpl->clients.end(); ++it) {
+            AudioClient& client = it.value();
+            if (client.outputBuffer) {
+                std::fill(pimpl->scratchBuffer.begin(), pimpl->scratchBuffer.begin() + needed, 0.0f);
+                int readFrames = client.outputBuffer->read(pimpl->scratchBuffer.data(),
+                                                           static_cast<int>(frames),
+                                                           client.channelCount,
+                                                           outChannels);
+                size_t total = static_cast<size_t>(readFrames) * outChannels;
+                for (size_t i = 0; i < total; ++i) {
+                    output[i] += pimpl->scratchBuffer[i];
+                }
+            }
+            if (input && inChannels > 0 && client.inputBuffer &&
+                (client.type == ClientType::Recorder || client.type == ClientType::Monitor)) {
+                client.inputBuffer->write(input, static_cast<int>(frames), inChannels, inChannels);
+            }
         }
     }
 
-    // Write input to clients that need it (recording, monitoring)
-    int inChannels = m_inputParams.channelCount;
-    for (auto it = pimpl->clients.begin(); it != pimpl->clients.end(); ++it) {
-        AudioClient& client = it.value();
-        if (client.type == AudioEngine::ClientType::Recorder && client.inputBuffer) {
-            client.inputBuffer->write(input, frames, inChannels, inChannels);
-        } else if (client.type == AudioEngine::ClientType::Monitor && client.inputBuffer) {
-            client.inputBuffer->write(input, frames, inChannels, inChannels);
+    // 3. Test tone generator (additive)
+    int toneLeft = pimpl->testToneSamplesLeft.load(std::memory_order_relaxed);
+    if (toneLeft > 0 && output && outChannels > 0) {
+        double freq = pimpl->testToneFreq.load(std::memory_order_relaxed);
+        double phaseInc = 2.0 * M_PI * freq / m_sampleRate;
+        int n = std::min(toneLeft, static_cast<int>(frames));
+        for (int f = 0; f < n; ++f) {
+            float s = 0.2f * static_cast<float>(std::sin(pimpl->testTonePhase));
+            pimpl->testTonePhase += phaseInc;
+            if (pimpl->testTonePhase >= 2.0 * M_PI)
+                pimpl->testTonePhase -= 2.0 * M_PI;
+            for (int c = 0; c < outChannels; ++c) {
+                output[f * outChannels + c] += s;
+            }
         }
+        pimpl->testToneSamplesLeft.store(toneLeft - n, std::memory_order_relaxed);
     }
 
-    // Also write to mix buffer for level meters
-    if (pimpl->mixBuffer) {
-        pimpl->mixBuffer->write(output, frames, outChannels, outChannels);
+    // 4. Soft limiter & RMS meter calculation
+    if (output && outChannels > 0) {
+        double sumL = 0.0;
+        double sumR = 0.0;
+        for (unsigned long f = 0; f < frames; ++f) {
+            for (int c = 0; c < outChannels; ++c) {
+                float& sample = output[f * outChannels + c];
+                if (sample > 1.0f || sample < -1.0f) {
+                    sample = std::tanh(sample);
+                }
+            }
+            float l = output[f * outChannels];
+            float r = outChannels > 1 ? output[f * outChannels + 1] : l;
+            sumL += static_cast<double>(l) * l;
+            sumR += static_cast<double>(r) * r;
+        }
+        if (frames > 0) {
+            pimpl->rmsLeft.store(static_cast<float>(std::sqrt(sumL / frames)), std::memory_order_relaxed);
+            pimpl->rmsRight.store(static_cast<float>(std::sqrt(sumR / frames)), std::memory_order_relaxed);
+        }
+        if (pimpl->mixBuffer) {
+            pimpl->mixBuffer->write(output, static_cast<int>(frames), outChannels, 2);
+        }
     }
 }
 
@@ -349,27 +536,16 @@ int AudioEngine::paCallback(const void* input, void* output,
                             PaStreamCallbackFlags statusFlags,
                             void* userData)
 {
+    Q_UNUSED(timeInfo);
     AudioEngine* engine = static_cast<AudioEngine*>(userData);
 
-    if (statusFlags & paInputOverflow) {
-        qWarning() << "Input overflow (xrun)";
-        emit engine->xrunOccurred();
-    }
-    if (statusFlags & paOutputUnderflow) {
-        qWarning() << "Output underflow (xrun)";
-        emit engine->xrunOccurred();
+    if (statusFlags & (paInputOverflow | paOutputUnderflow)) {
+        QMetaObject::invokeMethod(engine, "xrunOccurred", Qt::QueuedConnection);
     }
 
     const float* in = static_cast<const float*>(input);
     float* out = static_cast<float*>(output);
-
-    if (in) {
-        engine->processAudio(in, out, frameCount);
-    } else {
-        // No input - just process clients
-        std::fill(out, out + frameCount * engine->m_outputParams.channelCount, 0.0f);
-        engine->processAudio(nullptr, out, frameCount);
-    }
+    engine->processAudio(in, out, frameCount);
 
     return paContinue;
 }
@@ -409,5 +585,5 @@ void AudioEngine::setMode(Mode mode)
 
 bool AudioEngine::isRecording() const
 {
-    return pimpl->running && m_mode == Mode::Recording;
+    return pimpl->running.load() && m_mode == Mode::Recording;
 }
