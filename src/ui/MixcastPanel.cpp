@@ -17,6 +17,18 @@ MixcastPanel::MixcastPanel(QWidget* parent)
     auto& mgr = Mixcast4Manager::instance();
     connect(&mgr, &Mixcast4Manager::deviceConnected, this, &MixcastPanel::refreshStatus);
     connect(&mgr, &Mixcast4Manager::deviceDisconnected, this, &MixcastPanel::refreshStatus);
+    connect(&mgr, &Mixcast4Manager::channelChanged, this, [this](int ch, const QString& param, const QVariant& val) {
+        if (ch < 0 || ch >= 4) return;
+        if (param == "gain" && m_gains[ch]) {
+            m_gains[ch]->blockSignals(true);
+            m_gains[ch]->setValue(static_cast<int>(val.toFloat() * 100.0f));
+            m_gains[ch]->blockSignals(false);
+        } else if (param == "mute" && m_mutes[ch]) {
+            m_mutes[ch]->blockSignals(true);
+            m_mutes[ch]->setChecked(val.toBool());
+            m_mutes[ch]->blockSignals(false);
+        }
+    });
 }
 
 void MixcastPanel::setupUi()
@@ -188,8 +200,21 @@ void MixcastPanel::setupUi()
 
 void MixcastPanel::refreshStatus()
 {
-    bool conn = Mixcast4Manager::instance().isConnected();
+    auto& mgr = Mixcast4Manager::instance();
+    bool conn = mgr.isConnected();
     m_statusLabel->setText(conn ? tr("Mixcast 4 Status: Connected via USB HID")
                                 : tr("Mixcast 4 Status: Not connected (connect USB and click Scan Device)"));
     m_statusLabel->setStyleSheet(conn ? "color: #00cc44; font-weight: bold;" : "color: #ffaa44;");
+    for (int ch = 0; ch < 4; ++ch) {
+        if (m_gains[ch]) {
+            m_gains[ch]->blockSignals(true);
+            m_gains[ch]->setValue(static_cast<int>(mgr.getChannelStrip(ch, "gain").toFloat() * 100.0f));
+            m_gains[ch]->blockSignals(false);
+        }
+        if (m_mutes[ch]) {
+            m_mutes[ch]->blockSignals(true);
+            m_mutes[ch]->setChecked(mgr.getChannelStrip(ch, "mute").toBool());
+            m_mutes[ch]->blockSignals(false);
+        }
+    }
 }

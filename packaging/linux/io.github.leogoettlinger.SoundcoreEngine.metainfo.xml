@@ -17,6 +17,11 @@
   <url type="bugtracker">https://github.com/LeoGoettlinger/Soundcore-Engine/issues</url>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.0.4" date="2026-12-05">
+      <description>
+        <p>Added DJ crate filtering (All Tracks, Recently Added, Recordings), fixed async streaming deck assignment and Spotify Connect device refresh, corrected vertical fader orientation, completed Mixcast 4 preset global restore and surface sync, and expanded unit tests.</p>
+      </description>
+    </release>
     <release version="1.0.3" date="2026-12-05">
       <description>
         <p>Completed DJ and Recording FX rack parameter controls, full Mixcast 4 channel/master/monitor/soundpad surface, synchronized track headers and mixer strips, zoomable waveform display, updated documentation, and expanded unit tests.</p>
