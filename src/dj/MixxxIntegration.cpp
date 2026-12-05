@@ -844,7 +844,7 @@ QStringList MixxxIntegration::getPlaylistTracks(const QString& playlistName)
     }
 
     if (playlistName.compare("Recordings", Qt::CaseInsensitive) == 0) {
-        QString recDir = SettingsManager::instance().recordingDirectory();
+        QString recDir = SettingsManager::instance().value("recording/directory").toString();
         QStringList results;
         for (const auto& t : copy) {
             if ((!recDir.isEmpty() && t.filePath.startsWith(recDir)) ||
