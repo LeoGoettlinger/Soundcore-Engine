@@ -317,9 +317,8 @@ bool Mixcast4HID::setChannelHPF(int channel, bool enabled, float freq)
     uint16_t freqVal = static_cast<uint16_t>(freq);
 
     QByteArray data;
-    data.append(static_cast<char>(CMD_CHANNEL_EQ));
+    data.append(static_cast<char>(Mixcast4Protocol::CMD_CHANNEL_HPF));
     data.append(static_cast<char>(channel));
-    data.append(static_cast<char>(0x81)); // HPF sub-command
     data.append(static_cast<char>(enabled ? 1 : 0));
     data.append(static_cast<char>(freqVal & 0xFF));
     data.append(static_cast<char>((freqVal >> 8) & 0xFF));
@@ -339,9 +338,8 @@ bool Mixcast4HID::setChannelCompressor(int channel, bool enabled, float threshol
         return false;
 
     QByteArray data;
-    data.append(static_cast<char>(CMD_CHANNEL_DYNAMICS));
+    data.append(static_cast<char>(Mixcast4Protocol::CMD_CHANNEL_COMP));
     data.append(static_cast<char>(channel));
-    data.append(static_cast<char>(0x01)); // Compressor sub-command
     data.append(static_cast<char>(enabled ? 1 : 0));
     data.append(static_cast<char>(qBound(-60, static_cast<int>(threshold), 0) + 60));
     data.append(static_cast<char>(qBound(1, static_cast<int>(ratio * 10.0f), 200)));
@@ -364,9 +362,8 @@ bool Mixcast4HID::setChannelGate(int channel, bool enabled, float threshold)
         return false;
 
     QByteArray data;
-    data.append(static_cast<char>(CMD_CHANNEL_DYNAMICS));
+    data.append(static_cast<char>(Mixcast4Protocol::CMD_CHANNEL_GATE));
     data.append(static_cast<char>(channel));
-    data.append(static_cast<char>(0x02)); // Gate sub-command
     data.append(static_cast<char>(enabled ? 1 : 0));
     data.append(static_cast<char>(qBound(-80, static_cast<int>(threshold), 0) + 80));
 
