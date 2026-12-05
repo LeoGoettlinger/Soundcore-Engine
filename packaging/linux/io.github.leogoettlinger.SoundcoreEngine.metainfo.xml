@@ -17,6 +17,11 @@
   <url type="bugtracker">https://github.com/LeoGoettlinger/Soundcore-Engine/issues</url>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="1.0.2" date="2026-12-05">
+      <description>
+        <p>Full FFmpeg/PortAudio DJ and Multi-Track Recording engines, OAuth2 PKCE Spotify/Tidal streaming, Settings dialog, Mixcast 4 surface, and unit test suite.</p>
+      </description>
+    </release>
     <release version="1.0.0" date="2026-12-04">
       <description>
         <p>Initial release with DJ Mode, Recording Mode, Mixcast 4 HID support, and Linux packaging (.deb and Flatpak).</p>

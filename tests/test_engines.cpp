@@ -8,6 +8,7 @@
 #include "core/audio/RingBuffer.h"
 #include "core/settings/SettingsManager.h"
 #include "dj/MixxxIntegration.h"
+#include "hardware/mixcast4/Mixcast4Protocol.h"
 #include "recording/AudacityIntegration.h"
 #include "streaming/spotify/SpotifyManager.h"
 #include "streaming/tidal/TidalManager.h"
@@ -22,6 +23,7 @@ private slots:
     void testAudacityRecordingAndSqliteRoundTrip();
     void testStreamingPkceAndParsing();
     void testRingBufferLockFree();
+    void testMixcastProtocolAndSettings();
 };
 
 static std::vector<float> makeSineStereo(int sampleRate, double seconds, double freqHz, float amp = 0.5f)
@@ -218,6 +220,39 @@ void SoundcoreTests::testRingBufferLockFree()
     QCOMPARE(rb.read(out.data(), 256, 2, 2), 256);
     QCOMPARE(rb.availableRead(), 0);
     QVERIFY(std::abs(out[0] - 0.25f) < 1e-5f);
+}
+
+void SoundcoreTests::testMixcastProtocolAndSettings()
+{
+    QByteArray hs = Mixcast4Protocol::createHandshake();
+    QCOMPARE(hs.size(), 2);
+    QCOMPARE(static_cast<uint8_t>(hs[0]), static_cast<uint8_t>(Mixcast4Protocol::REPORT_ID_HANDSHAKE));
+
+    QByteArray muteCmd = Mixcast4Protocol::createChannelMute(0, true);
+    QCOMPARE(static_cast<uint8_t>(muteCmd[0]), static_cast<uint8_t>(Mixcast4Protocol::REPORT_ID_COMMAND));
+    QCOMPARE(static_cast<uint8_t>(muteCmd[1]), static_cast<uint8_t>(Mixcast4Protocol::CMD_CHANNEL_MUTE));
+    QCOMPARE(static_cast<uint8_t>(muteCmd[3]), static_cast<uint8_t>(0)); // inverted polarity
+
+    // State dump round-trip with BOOL + UINT32 entries
+    QByteArray stateDump;
+    stateDump.append(static_cast<char>(Mixcast4Protocol::REPORT_ID_STATE));
+    // obj 0x1000, TYPE_UINT32, value 96
+    stateDump.append(static_cast<char>(0x00));
+    stateDump.append(static_cast<char>(0x10));
+    stateDump.append(static_cast<char>(Mixcast4Protocol::TYPE_UINT32));
+    stateDump.append(static_cast<char>(96));
+    stateDump.append(static_cast<char>(0));
+    stateDump.append(static_cast<char>(0));
+    stateDump.append(static_cast<char>(0));
+
+    QMap<QString, QVariant> parsed;
+    QVERIFY(Mixcast4Protocol::parseStateDump(stateDump, parsed));
+    QCOMPARE(parsed.value("obj_1000").toUInt(), 96u);
+
+    auto& sm = SettingsManager::instance();
+    sm.setSpotifyClientId("test_client_123");
+    QCOMPARE(sm.spotifyClientId(), QString("test_client_123"));
+    sm.setSpotifyClientId("");
 }
 
 QTEST_MAIN(SoundcoreTests)

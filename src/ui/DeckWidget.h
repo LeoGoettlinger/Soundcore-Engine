@@ -58,8 +58,10 @@ private:
 
     // Track info
     QLabel* m_trackLabel = nullptr;
+    QLabel* m_timeLabel = nullptr;
     QLabel* m_bpmLabel = nullptr;
     QLabel* m_keyLabel = nullptr;
+    double m_durationSeconds = 0.0;
 
     // Waveform
     class WaveformWidget* m_waveform = nullptr;

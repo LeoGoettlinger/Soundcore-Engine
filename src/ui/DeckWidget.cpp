@@ -35,6 +35,8 @@ void DeckWidget::setTrackInfo(const QString& path)
         m_trackLabel->setText(name.isEmpty() ? QString("Deck %1").arg(m_deckNumber) : name);
         m_trackLabel->setToolTip(path);
     }
+    m_durationSeconds = m_mixxx ? m_mixxx->trackDuration(m_deckNumber) : 0.0;
+    setPosition(0.0);
 }
 
 void DeckWidget::setWaveformPeaks(const QVector<float>& peaks)
@@ -53,6 +55,15 @@ void DeckWidget::setPlaying(bool playing)
 void DeckWidget::setPosition(double position)
 {
     if (m_waveform) m_waveform->setPlayheadPosition(position);
+    if (m_timeLabel) {
+        int totalSec = static_cast<int>(m_durationSeconds);
+        int curSec = static_cast<int>(position * m_durationSeconds);
+        m_timeLabel->setText(QString("%1:%2 / %3:%4")
+            .arg(curSec / 60, 2, 10, QChar('0'))
+            .arg(curSec % 60, 2, 10, QChar('0'))
+            .arg(totalSec / 60, 2, 10, QChar('0'))
+            .arg(totalSec % 60, 2, 10, QChar('0')));
+    }
 }
 
 void DeckWidget::setBpm(double bpm)
@@ -81,6 +92,10 @@ void DeckWidget::setupUi()
     m_bpmLabel = new QLabel("BPM: --");
     m_bpmLabel->setStyleSheet("color: #aaa; font-size: 11px;");
     headerLayout->addWidget(m_bpmLabel);
+
+    m_timeLabel = new QLabel("00:00 / 00:00");
+    m_timeLabel->setStyleSheet("color: #00ccff; font-size: 11px; font-family: monospace;");
+    headerLayout->addWidget(m_timeLabel);
 
     auto* loadBtn = new QPushButton(tr("Load"), this);
     loadBtn->setFixedHeight(22);

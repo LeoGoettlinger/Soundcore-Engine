@@ -19,7 +19,7 @@ int main(int argc, char *argv[])
 #endif
     QApplication::setOrganizationName("SoundcoreEngine");
     QApplication::setApplicationName("Soundcore Engine");
-    QApplication::setApplicationVersion("1.0.0");
+    QApplication::setApplicationVersion("1.0.2");
 
     QApplication app(argc, argv);
     app.setWindowIcon(QIcon(":/icons/app-icon.png"));

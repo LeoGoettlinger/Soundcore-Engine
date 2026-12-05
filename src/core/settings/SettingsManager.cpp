@@ -246,7 +246,7 @@ void SettingsManager::setStartInDjMode(bool djMode)
 QString SettingsManager::theme() const
 {
     QMutexLocker locker(&m_mutex);
-    return m_settings->value(kTheme, "system").toString();
+    return m_settings->value(kTheme, "dark").toString();
 }
 
 void SettingsManager::setTheme(const QString& theme)
