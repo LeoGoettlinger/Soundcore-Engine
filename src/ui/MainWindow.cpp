@@ -210,7 +210,7 @@ void MainWindow::setupMenuBar()
     helpMenu->addSeparator();
     helpMenu->addAction(tr("&About"), this, [this]() {
         QMessageBox::about(this, tr("About Soundcore Engine"),
-            tr("Soundcore Engine v1.0.2\n"
+            tr("Soundcore Engine v1.0.3\n"
                "DJ + Multi-Track Recording Hybrid Application\n"
                "PortAudio + FFmpeg + Qt6 + TASCAM Mixcast 4"));
     });
