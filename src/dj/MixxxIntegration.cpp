@@ -3,6 +3,7 @@
 #include "core/audio/AudioEncoder.h"
 #include "core/audio/AudioEngine.h"
 #include "core/settings/SettingsManager.h"
+#include <QDateTime>
 #include <QDebug>
 #include <QDir>
 #include <QDirIterator>
@@ -836,8 +837,41 @@ QStringList MixxxIntegration::getCrates()
 
 QStringList MixxxIntegration::getPlaylistTracks(const QString& playlistName)
 {
-    Q_UNUSED(playlistName);
-    return searchLibrary("");
+    QVector<LibraryTrack> copy;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        copy = pimpl->library;
+    }
+
+    if (playlistName.compare("Recordings", Qt::CaseInsensitive) == 0) {
+        QString recDir = SettingsManager::instance().recordingDirectory();
+        QStringList results;
+        for (const auto& t : copy) {
+            if ((!recDir.isEmpty() && t.filePath.startsWith(recDir)) ||
+                t.filePath.contains("mix", Qt::CaseInsensitive) ||
+                t.filePath.contains("rec", Qt::CaseInsensitive)) {
+                results << t.filePath;
+            }
+        }
+        return results;
+    }
+
+    if (playlistName.compare("Recently Added", Qt::CaseInsensitive) == 0) {
+        std::sort(copy.begin(), copy.end(), [](const LibraryTrack& a, const LibraryTrack& b) {
+            return QFileInfo(a.filePath).lastModified() > QFileInfo(b.filePath).lastModified();
+        });
+        QStringList results;
+        for (int i = 0; i < copy.size() && i < 50; ++i) {
+            results << copy[i].filePath;
+        }
+        return results;
+    }
+
+    QStringList all;
+    for (const auto& t : copy) {
+        all << t.filePath;
+    }
+    return all;
 }
 
 QStringList MixxxIntegration::availableEffects() const

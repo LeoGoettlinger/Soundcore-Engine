@@ -118,6 +118,14 @@ void SoundcoreTests::testMixxxDjEngine()
     auto recDec = AudioDecoder::decodeFile(mixOut, 48000, 2);
     QVERIFY(recDec.valid);
 
+    dj.scanLibrary({dir.path()});
+    QCOMPARE(dj.libraryTracks().size(), 2);
+    QVERIFY(dj.getCrates().contains("Recordings"));
+    QStringList recs = dj.getPlaylistTracks("Recordings");
+    QCOMPARE(recs.size(), 1);
+    QVERIFY(recs[0].endsWith("mix_rec.wav"));
+    QCOMPARE(dj.getPlaylistTracks("Recently Added").size(), 2);
+
     dj.shutdown();
 }
 

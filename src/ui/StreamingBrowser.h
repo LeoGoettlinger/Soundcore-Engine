@@ -7,6 +7,7 @@
 #include <QLabel>
 #include <QTableView>
 #include <QStandardItemModel>
+#include <QHash>
 
 class MixxxIntegration;
 
@@ -38,9 +39,12 @@ private:
     QPushButton* m_loginBtn = nullptr;
     QPushButton* m_settingsBtn = nullptr;
     QComboBox* m_deviceCombo = nullptr;
+    QPushButton* m_refreshDevicesBtn = nullptr;
     QLineEdit* m_searchEdit = nullptr;
     QPushButton* m_searchBtn = nullptr;
     QTableView* m_resultsTable = nullptr;
     QStandardItemModel* m_model = nullptr;
     int m_pendingDeckLoad = 1;
+    int m_nextAutoDeck = 1;
+    QHash<QString, int> m_pendingDeckByTitle;
 };

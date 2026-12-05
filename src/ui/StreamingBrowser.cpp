@@ -15,7 +15,10 @@ StreamingBrowser::StreamingBrowser(MixxxIntegration* mixxx, QWidget* parent)
     updateAuthStatus();
 
     auto& sp = SpotifyManager::instance();
-    connect(&sp, &SpotifyManager::authenticated, this, &StreamingBrowser::updateAuthStatus);
+    connect(&sp, &SpotifyManager::authenticated, this, [this]() {
+        updateAuthStatus();
+        SpotifyManager::instance().playback()->fetchDevices();
+    });
     connect(&sp, &SpotifyManager::authenticationFailed, this, [this](const QString& err) {
         m_authStatus->setText(tr("Error: %1").arg(err));
         m_authStatus->setStyleSheet("color: #ff6666;");
@@ -54,9 +57,10 @@ StreamingBrowser::StreamingBrowser(MixxxIntegration* mixxx, QWidget* parent)
         }
     });
     connect(sp.playback(), &SpotifyPlayback::previewDownloaded, this, [this](const QString& path, const QString& title) {
-        if (m_mixxx && m_mixxx->loadTrack(m_pendingDeckLoad, path)) {
-            m_mixxx->play(m_pendingDeckLoad);
-            emit statusMessage(tr("Loaded Spotify preview '%1' to Deck %2").arg(title).arg(m_pendingDeckLoad));
+        int deck = m_pendingDeckByTitle.contains(title) ? m_pendingDeckByTitle.take(title) : m_pendingDeckLoad;
+        if (m_mixxx && m_mixxx->loadTrack(deck, path)) {
+            m_mixxx->play(deck);
+            emit statusMessage(tr("Loaded Spotify preview '%1' to Deck %2").arg(title).arg(deck));
         }
     });
     connect(sp.playback(), &SpotifyPlayback::errorOccurred, this, [this](const QString& err) {
@@ -91,9 +95,10 @@ StreamingBrowser::StreamingBrowser(MixxxIntegration* mixxx, QWidget* parent)
         emit statusMessage(tr("Tidal: %1 tracks found").arg(tracks.size()));
     });
     connect(&td, &TidalManager::streamReady, this, [this](const QString& path, const QString& title) {
-        if (m_mixxx && m_mixxx->loadTrack(m_pendingDeckLoad, path)) {
-            m_mixxx->play(m_pendingDeckLoad);
-            emit statusMessage(tr("Loaded Tidal '%1' to Deck %2").arg(title).arg(m_pendingDeckLoad));
+        int deck = m_pendingDeckByTitle.contains(title) ? m_pendingDeckByTitle.take(title) : m_pendingDeckLoad;
+        if (m_mixxx && m_mixxx->loadTrack(deck, path)) {
+            m_mixxx->play(deck);
+            emit statusMessage(tr("Loaded Tidal '%1' to Deck %2").arg(title).arg(deck));
         }
     });
     connect(&td, &TidalManager::errorOccurred, this, [this](const QString& err) {
@@ -128,6 +133,7 @@ void StreamingBrowser::setupUi()
     m_authStatus->setWordWrap(true);
     layout->addWidget(m_authStatus);
 
+    auto* deviceRow = new QHBoxLayout();
     m_deviceCombo = new QComboBox(this);
     m_deviceCombo->addItem(tr("Spotify Connect Device (auto)"), "");
     connect(m_deviceCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int idx) {
@@ -136,7 +142,20 @@ void StreamingBrowser::setupUi()
             SpotifyManager::instance().playback()->setActiveDevice(devId);
         }
     });
-    layout->addWidget(m_deviceCombo);
+    deviceRow->addWidget(m_deviceCombo, 1);
+
+    m_refreshDevicesBtn = new QPushButton(tr("↻"), this);
+    m_refreshDevicesBtn->setFixedWidth(28);
+    m_refreshDevicesBtn->setToolTip(tr("Refresh Spotify Connect devices"));
+    connect(m_refreshDevicesBtn, &QPushButton::clicked, this, [this]() {
+        if (SpotifyManager::instance().isAuthenticated()) {
+            SpotifyManager::instance().playback()->fetchDevices();
+        } else {
+            emit statusMessage(tr("Login to Spotify first to list Connect devices"));
+        }
+    });
+    deviceRow->addWidget(m_refreshDevicesBtn);
+    layout->addLayout(deviceRow);
 
     auto* searchRow = new QHBoxLayout();
     m_searchEdit = new QLineEdit(this);
@@ -176,8 +195,13 @@ void StreamingBrowser::setupUi()
 
 void StreamingBrowser::onServiceChanged(int index)
 {
-    m_deviceCombo->setVisible(index == 0);
+    bool isSpotify = (index == 0);
+    m_deviceCombo->setVisible(isSpotify);
+    if (m_refreshDevicesBtn) m_refreshDevicesBtn->setVisible(isSpotify);
     updateAuthStatus();
+    if (isSpotify && SpotifyManager::instance().isAuthenticated()) {
+        SpotifyManager::instance().playback()->fetchDevices();
+    }
 }
 
 void StreamingBrowser::updateAuthStatus()
@@ -230,8 +254,8 @@ void StreamingBrowser::onSearchClicked()
 
 void StreamingBrowser::onResultDoubleClicked(const QModelIndex&)
 {
-    loadSelectedRowToDeck(m_pendingDeckLoad);
-    m_pendingDeckLoad = (m_pendingDeckLoad % 4) + 1;
+    loadSelectedRowToDeck(m_nextAutoDeck);
+    m_nextAutoDeck = (m_nextAutoDeck % 4) + 1;
 }
 
 void StreamingBrowser::loadSelectedRowToDeck(int deck)
@@ -245,6 +269,7 @@ void StreamingBrowser::loadSelectedRowToDeck(int deck)
     QString idOrUri = idx.data(Qt::UserRole + 1).toString();
     QString previewUrl = idx.data(Qt::UserRole + 2).toString();
     QString title = idx.data(Qt::UserRole + 3).toString();
+    m_pendingDeckByTitle.insert(title, deck);
 
     if (service == "spotify") {
         if (!previewUrl.isEmpty()) {
