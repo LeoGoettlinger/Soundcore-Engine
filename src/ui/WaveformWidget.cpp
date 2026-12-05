@@ -2,10 +2,12 @@
 #include "core/audio/AudioEngine.h"
 #include "core/audio/RingBuffer.h"
 #include <QPainter>
+#include <QPainterPath>
 #include <QMouseEvent>
 #include <QWheelEvent>
 #include <QDebug>
 #include <algorithm>
+#include <cmath>
 
 WaveformWidget::WaveformWidget(QWidget* parent)
     : QFrame(parent)
@@ -20,7 +22,6 @@ WaveformWidget::~WaveformWidget() = default;
 void WaveformWidget::setAudioEngine(AudioEngine* engine)
 {
     m_audioEngine = engine;
-    // Could connect to level meter signals here
 }
 
 void WaveformWidget::setWaveformData(const QVector<float>& peaks)
@@ -50,6 +51,8 @@ void WaveformWidget::clear()
     m_playheadPos = 0.0;
     m_selectionStart = -1.0;
     m_selectionEnd = -1.0;
+    m_zoom = 1.0;
+    m_offset = 0.0;
     update();
 }
 
@@ -59,60 +62,65 @@ void WaveformWidget::paintEvent(QPaintEvent* event)
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing);
 
-    // Background
     painter.fillRect(rect(), m_bgColor);
-
-    // Grid
     drawGrid(painter);
-
-    // Waveform
     drawWaveform(painter);
-
-    // Selection
     drawSelection(painter);
-
-    // Playhead
     drawPlayhead(painter);
 }
 
 void WaveformWidget::drawWaveform(QPainter& painter)
 {
-    if (m_peaks.isEmpty())
+    if (m_peaks.isEmpty() || width() <= 1)
         return;
 
     int w = width();
     int h = height();
     int midY = h / 2;
 
-    // Draw as filled area with gradient
-    QPainterPath pathTop, pathBottom;
-    pathTop.moveTo(0, midY);
-    pathBottom.moveTo(0, midY);
-
-    int peakCount = m_peaks.size() / 2; // min/max pairs
+    int peakCount = m_peaks.size() / 2;
     if (peakCount <= 1)
         return;
 
-    double step = (w - 1) / double(peakCount - 1);
+    double span = 1.0 / qMax(1.0, m_zoom);
+    double startNorm = qBound(0.0, m_offset, 1.0 - span);
+    double endNorm = startNorm + span;
 
-    for (int i = 0; i < peakCount; ++i) {
+    int firstIdx = qBound(0, static_cast<int>(startNorm * (peakCount - 1)), peakCount - 1);
+    int lastIdx = qBound(firstIdx + 1, static_cast<int>(std::ceil(endNorm * (peakCount - 1))), peakCount - 1);
+
+    QPainterPath pathTop, pathBottom;
+    bool started = false;
+
+    for (int i = firstIdx; i <= lastIdx; ++i) {
+        double norm = static_cast<double>(i) / (peakCount - 1);
+        double x = ((norm - startNorm) / span) * (w - 1);
+
         float minVal = m_peaks[i * 2];
         float maxVal = m_peaks[i * 2 + 1];
-        double x = i * step;
 
-        int yMin = midY - int(maxVal * midY);
-        int yMax = midY - int(minVal * midY);
+        int yTop = midY - static_cast<int>(maxVal * midY);
+        int yBot = midY - static_cast<int>(minVal * midY);
 
-        pathTop.lineTo(x, yMin);
-        pathBottom.lineTo(x, yMax);
+        if (!started) {
+            pathTop.moveTo(x, midY);
+            pathBottom.moveTo(x, midY);
+            started = true;
+        }
+        pathTop.lineTo(x, yTop);
+        pathBottom.lineTo(x, yBot);
     }
 
-    pathTop.lineTo(w - 1, midY);
-    pathBottom.lineTo(w - 1, midY);
+    if (!started)
+        return;
+
+    double lastNorm = static_cast<double>(lastIdx) / (peakCount - 1);
+    double endX = ((lastNorm - startNorm) / span) * (w - 1);
+    pathTop.lineTo(endX, midY);
+    pathBottom.lineTo(endX, midY);
     pathTop.closeSubpath();
     pathBottom.closeSubpath();
 
-    // Fill
     QLinearGradient grad(0, 0, 0, h);
     grad.setColorAt(0, m_waveformColor.lighter(150));
     grad.setColorAt(0.5, m_waveformColor);
@@ -124,7 +132,6 @@ void WaveformWidget::drawWaveform(QPainter& painter)
     grad.setColorAt(1, m_waveformColorAlt.darker(150));
     painter.fillPath(pathBottom, grad);
 
-    // Outline
     QPen pen(m_waveformColor.darker(100));
     pen.setWidth(1);
     painter.setPen(pen);
@@ -134,7 +141,12 @@ void WaveformWidget::drawWaveform(QPainter& painter)
 
 void WaveformWidget::drawPlayhead(QPainter& painter)
 {
-    int x = int(m_playheadPos * (width() - 1));
+    double span = 1.0 / qMax(1.0, m_zoom);
+    double startNorm = qBound(0.0, m_offset, 1.0 - span);
+    if (m_playheadPos < startNorm || m_playheadPos > startNorm + span)
+        return;
+
+    int x = static_cast<int>(((m_playheadPos - startNorm) / span) * (width() - 1));
     QPen pen(m_playheadColor);
     pen.setWidth(2);
     painter.setPen(pen);
@@ -146,17 +158,21 @@ void WaveformWidget::drawSelection(QPainter& painter)
     if (m_selectionStart < 0 || m_selectionEnd < 0)
         return;
 
-    int x1 = int(m_selectionStart * (width() - 1));
-    int x2 = int(m_selectionEnd * (width() - 1));
+    double span = 1.0 / qMax(1.0, m_zoom);
+    double startNorm = qBound(0.0, m_offset, 1.0 - span);
 
-    painter.fillRect(x1, 0, x2 - x1, height(), m_selectionColor);
+    int x1 = static_cast<int>(((m_selectionStart - startNorm) / span) * (width() - 1));
+    int x2 = static_cast<int>(((m_selectionEnd - startNorm) / span) * (width() - 1));
+    if (x2 < 0 || x1 > width())
+        return;
 
-    // Selection handles
+    painter.fillRect(x1, 0, qMax(1, x2 - x1), height(), m_selectionColor);
+
     QPen pen(m_playheadColor);
     pen.setWidth(2);
     painter.setPen(pen);
-    painter.drawLine(x1, 0, x1, height());
-    painter.drawLine(x2, 0, x2, height());
+    if (x1 >= 0 && x1 <= width()) painter.drawLine(x1, 0, x1, height());
+    if (x2 >= 0 && x2 <= width()) painter.drawLine(x2, 0, x2, height());
 }
 
 void WaveformWidget::drawGrid(QPainter& painter)
@@ -169,14 +185,12 @@ void WaveformWidget::drawGrid(QPainter& painter)
     int w = width();
     int h = height();
 
-    // Time markers (every 10% by default)
     for (int i = 0; i <= 10; ++i) {
         double pos = i * 0.1;
-        int x = int(pos * (w - 1));
+        int x = static_cast<int>(pos * (w - 1));
         painter.drawLine(x, 0, x, h);
     }
 
-    // Center line
     pen.setColor(m_gridColor.lighter(120));
     pen.setStyle(Qt::SolidLine);
     painter.setPen(pen);
@@ -185,23 +199,23 @@ void WaveformWidget::drawGrid(QPainter& painter)
 
 void WaveformWidget::mousePressEvent(QMouseEvent* event)
 {
-    if (event->button() != Qt::LeftButton)
+    if (event->button() != Qt::LeftButton || width() <= 1)
         return;
 
-    double pos = event->position().x() / double(width() - 1);
-    pos = qBound(0.0, pos, 1.0);
+    double span = 1.0 / qMax(1.0, m_zoom);
+    double startNorm = qBound(0.0, m_offset, 1.0 - span);
+    double localX = event->position().x() / double(width() - 1);
+    double pos = qBound(0.0, startNorm + localX * span, 1.0);
 
-    // Check if clicking on playhead
-    int playheadX = int(m_playheadPos * (width() - 1));
+    int playheadX = static_cast<int>(((m_playheadPos - startNorm) / span) * (width() - 1));
     if (qAbs(event->position().x() - playheadX) <= 5) {
         m_draggingPlayhead = true;
         return;
     }
 
-    // Check selection handles
     if (m_selectionStart >= 0 && m_selectionEnd >= 0) {
-        int selStartX = int(m_selectionStart * (width() - 1));
-        int selEndX = int(m_selectionEnd * (width() - 1));
+        int selStartX = static_cast<int>(((m_selectionStart - startNorm) / span) * (width() - 1));
+        int selEndX = static_cast<int>(((m_selectionEnd - startNorm) / span) * (width() - 1));
 
         if (qAbs(event->position().x() - selStartX) <= 5) {
             m_draggingSelection = true;
@@ -214,22 +228,25 @@ void WaveformWidget::mousePressEvent(QMouseEvent* event)
             return;
         }
 
-        // Click inside selection
         if (pos >= m_selectionStart && pos <= m_selectionEnd) {
             m_draggingSelection = true;
-            m_dragHandle = 3; // Move whole selection
+            m_dragHandle = 3;
             return;
         }
     }
 
-    // Click on empty area - set playhead
     emit positionClicked(pos);
 }
 
 void WaveformWidget::mouseMoveEvent(QMouseEvent* event)
 {
-    double pos = event->position().x() / double(width() - 1);
-    pos = qBound(0.0, pos, 1.0);
+    if (width() <= 1)
+        return;
+
+    double span = 1.0 / qMax(1.0, m_zoom);
+    double startNorm = qBound(0.0, m_offset, 1.0 - span);
+    double localX = event->position().x() / double(width() - 1);
+    double pos = qBound(0.0, startNorm + localX * span, 1.0);
 
     if (m_draggingPlayhead) {
         emit positionClicked(pos);
@@ -268,13 +285,20 @@ void WaveformWidget::mouseReleaseEvent(QMouseEvent* event)
 
 void WaveformWidget::wheelEvent(QWheelEvent* event)
 {
-    // Zoom with Ctrl, scroll horizontally otherwise
     if (event->modifiers() & Qt::ControlModifier) {
-        double zoomFactor = event->angleDelta().y() > 0 ? 1.1 : 0.9;
-        m_zoom = qBound(0.1, m_zoom * zoomFactor, 100.0);
+        double oldSpan = 1.0 / qMax(1.0, m_zoom);
+        double cursorFrac = (width() > 1) ? qBound(0.0, event->position().x() / double(width() - 1), 1.0) : 0.5;
+        double anchorNorm = m_offset + cursorFrac * oldSpan;
+
+        double zoomFactor = event->angleDelta().y() > 0 ? 1.2 : 1.0 / 1.2;
+        m_zoom = qBound(1.0, m_zoom * zoomFactor, 64.0);
+
+        double newSpan = 1.0 / m_zoom;
+        m_offset = qBound(0.0, anchorNorm - cursorFrac * newSpan, qMax(0.0, 1.0 - newSpan));
     } else {
-        m_offset += event->angleDelta().x() * 0.001;
-        m_offset = qBound(0.0, m_offset, 1.0 - 1.0 / m_zoom);
+        double span = 1.0 / qMax(1.0, m_zoom);
+        double delta = (event->angleDelta().x() != 0 ? event->angleDelta().x() : event->angleDelta().y()) * -0.0005 * span;
+        m_offset = qBound(0.0, m_offset + delta, qMax(0.0, 1.0 - span));
     }
     update();
 }

@@ -101,11 +101,17 @@ void SoundcoreTests::testMixxxDjEngine()
     dj.triggerHotcue(1, 1); // jumps back to 0.5
     QVERIFY(std::abs(dj.position(1) - 0.5) < 0.02);
 
-    // Effect + Filter
+    // Effect + Filter + Bypass + Parameters
     QVERIFY(dj.enableEffect(1, 1, "Delay"));
+    dj.setEffectParameter(1, 1, "Mix", 0.5f);
+    dj.setEffectParameter(1, 1, "Depth", 0.7f);
+    dj.setEffectParameter(1, 1, "Rate", 0.4f);
+    dj.setEffectParameter(1, 1, "Feedback", 0.35f);
+    dj.setEffectBypass(1, 1, false);
     dj.setFilter(1, 800.0f, 0.4f);
     std::fill(out.begin(), out.end(), 0.0f);
     dj.renderFrames(out.data(), 1024, 2, 48000.0);
+    dj.setEffectBypass(1, 1, true);
 
     dj.stopRecording();
     QVERIFY(QFileInfo::exists(mixOut));
@@ -135,8 +141,11 @@ void SoundcoreTests::testAudacityRecordingAndSqliteRoundTrip()
     auto peaks = rec.getWaveformPeaks(0, 50);
     QCOMPARE(peaks.size(), 100);
 
-    // Normalize + Undo/Redo
+    // Normalize + Parameterized FX + Undo/Redo
     QVERIFY(rec.applyEffect(0, "Normalize"));
+    QVERIFY(rec.applyEffect(0, "Amplify", {{"gain", 1.2}}));
+    QVERIFY(rec.applyEffect(0, "Delay", {{"delaySec", 0.05}, {"feedback", 0.3}, {"mix", 0.4}}));
+    QVERIFY(rec.applyEffect(0, "Compressor", {{"threshold", 0.4}, {"ratio", 4.0}}));
     QVERIFY(rec.canUndo());
     QVERIFY(rec.undo());
     QVERIFY(rec.canRedo());

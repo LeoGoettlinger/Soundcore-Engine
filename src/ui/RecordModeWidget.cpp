@@ -38,11 +38,36 @@ RecordModeWidget::RecordModeWidget(AudacityIntegration* audacity, QWidget* paren
                     .arg(secs, 4, 'f', 1, QChar('0')));
             }
         });
+        connect(m_audacity, &AudacityIntegration::projectCreated, this, [this](const QString&) {
+            int count = m_audacity->trackCount();
+            createTrack(count);
+            for (int i = 0; i < count; ++i) {
+                QString name = m_audacity->trackName(i);
+                bool armed = m_audacity->isTrackArmed(i);
+                if (i < m_trackModel->rowCount()) {
+                    m_trackModel->item(i, 0)->setText(name);
+                    m_trackModel->item(i, 2)->setText(armed ? tr("Armed") : tr("Ready"));
+                }
+                if (i < m_trackArms.size()) {
+                    m_trackArms[i]->blockSignals(true);
+                    m_trackArms[i]->setChecked(armed);
+                    m_trackArms[i]->blockSignals(false);
+                }
+                if (m_trackHeader) {
+                    m_trackHeader->setTrackName(i, name);
+                    m_trackHeader->setTrackArmed(i, armed);
+                }
+            }
+            refreshSelectedTrackWaveform();
+        });
         connect(m_audacity, &AudacityIntegration::trackWaveformChanged, this, [this](int track) {
             if (track == m_selectedTrack) refreshSelectedTrackWaveform();
             if (track >= 0 && track < m_trackModel->rowCount()) {
                 m_trackModel->item(track, 0)->setText(m_audacity->trackName(track));
                 m_trackModel->item(track, 1)->setText(QString("%1 s").arg(m_audacity->duration(), 0, 'f', 1));
+            }
+            if (m_trackHeader) {
+                m_trackHeader->setTrackName(track, m_audacity->trackName(track));
             }
         });
         connect(m_audacity, &AudacityIntegration::masterLevelsChanged, this, [this](float l, float r) {
@@ -401,6 +426,9 @@ void RecordModeWidget::setupMixer()
 void RecordModeWidget::createTrack(int trackCount)
 {
     m_trackCount = trackCount;
+    if (m_trackModel->rowCount() > trackCount) {
+        m_trackModel->setRowCount(trackCount);
+    }
     while (m_trackModel->rowCount() < trackCount) {
         int row = m_trackModel->rowCount();
         QList<QStandardItem*> items;
@@ -412,6 +440,9 @@ void RecordModeWidget::createTrack(int trackCount)
     }
     if (m_trackHeader) {
         m_trackHeader->setTrackCount(trackCount);
+        for (int i = 0; i < trackCount; ++i) {
+            m_trackHeader->setTrackArmed(i, i < 4);
+        }
     }
 }
 
@@ -579,6 +610,9 @@ void RecordModeWidget::onTrackArmChanged(int track, bool armed)
         m_trackArms[track]->setChecked(armed);
         m_trackArms[track]->blockSignals(false);
     }
+    if (m_trackHeader) {
+        m_trackHeader->setTrackArmed(track, armed);
+    }
     if (m_audacity) {
         m_audacity->setTrackArmed(track, armed);
     }
@@ -594,6 +628,9 @@ void RecordModeWidget::onTrackMuteChanged(int track, bool muted)
         m_trackMutes[track]->setChecked(muted);
         m_trackMutes[track]->blockSignals(false);
     }
+    if (m_trackHeader) {
+        m_trackHeader->setTrackMuted(track, muted);
+    }
     if (m_audacity) {
         m_audacity->setTrackMute(track, muted);
     }
@@ -606,6 +643,9 @@ void RecordModeWidget::onTrackSoloChanged(int track, bool solo)
         m_trackSolos[track]->setChecked(solo);
         m_trackSolos[track]->blockSignals(false);
     }
+    if (m_trackHeader) {
+        m_trackHeader->setTrackSolo(track, solo);
+    }
     if (m_audacity) {
         m_audacity->setTrackSolo(track, solo);
     }
@@ -613,6 +653,14 @@ void RecordModeWidget::onTrackSoloChanged(int track, bool solo)
 
 void RecordModeWidget::onMonitorModeChanged(int track, int mode)
 {
+    if (track >= 0 && track < m_trackMonitors.size()) {
+        m_trackMonitors[track]->blockSignals(true);
+        m_trackMonitors[track]->setCurrentIndex(mode);
+        m_trackMonitors[track]->blockSignals(false);
+    }
+    if (m_trackHeader) {
+        m_trackHeader->setTrackMonitor(track, mode);
+    }
     if (m_audacity) {
         m_audacity->setTrackMonitor(track, mode);
     }

@@ -15,6 +15,11 @@ public:
     ~TrackHeaderWidget() override;
 
     void setTrackCount(int count);
+    void setTrackArmed(int track, bool armed);
+    void setTrackMuted(int track, bool muted);
+    void setTrackSolo(int track, bool solo);
+    void setTrackMonitor(int track, int mode);
+    void setTrackName(int track, const QString& name);
 
 signals:
     void armChanged(int track, bool armed);

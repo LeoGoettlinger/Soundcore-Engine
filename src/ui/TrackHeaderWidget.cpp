@@ -132,3 +132,41 @@ void TrackHeaderWidget::createTrackHeader(int track)
     m_nameLabels.append(nameLabel);
     m_layout->insertWidget(m_layout->count() - 1, header); // Insert before stretch
 }
+
+void TrackHeaderWidget::setTrackArmed(int track, bool armed)
+{
+    if (track < 0 || track >= m_armButtons.size()) return;
+    m_armButtons[track]->blockSignals(true);
+    m_armButtons[track]->setChecked(armed);
+    m_armButtons[track]->blockSignals(false);
+}
+
+void TrackHeaderWidget::setTrackMuted(int track, bool muted)
+{
+    if (track < 0 || track >= m_muteButtons.size()) return;
+    m_muteButtons[track]->blockSignals(true);
+    m_muteButtons[track]->setChecked(muted);
+    m_muteButtons[track]->blockSignals(false);
+}
+
+void TrackHeaderWidget::setTrackSolo(int track, bool solo)
+{
+    if (track < 0 || track >= m_soloButtons.size()) return;
+    m_soloButtons[track]->blockSignals(true);
+    m_soloButtons[track]->setChecked(solo);
+    m_soloButtons[track]->blockSignals(false);
+}
+
+void TrackHeaderWidget::setTrackMonitor(int track, int mode)
+{
+    if (track < 0 || track >= m_monitorCombos.size()) return;
+    m_monitorCombos[track]->blockSignals(true);
+    m_monitorCombos[track]->setCurrentIndex(mode);
+    m_monitorCombos[track]->blockSignals(false);
+}
+
+void TrackHeaderWidget::setTrackName(int track, const QString& name)
+{
+    if (track < 0 || track >= m_nameLabels.size()) return;
+    m_nameLabels[track]->setText(name);
+}
