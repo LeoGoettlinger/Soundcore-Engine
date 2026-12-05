@@ -634,10 +634,6 @@ void RecordModeWidget::onMonitorModeChanged(int track, int mode)
     }
 }
 
-void RecordModeWidget::updateTransportState()
-{
-}
-
 void RecordModeWidget::updateLevelMeters()
 {
     if (!m_audacity) return;
