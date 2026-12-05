@@ -70,6 +70,7 @@ private:
     QPushButton* m_playButton = nullptr;
     QPushButton* m_cueButton = nullptr;
     QPushButton* m_syncButton = nullptr;
+    QPushButton* m_loopButton = nullptr;
     QPushButton* m_hotcueButtons[8] = {nullptr};
 
     // Controls

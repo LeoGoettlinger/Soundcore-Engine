@@ -306,7 +306,6 @@ void RecordModeWidget::setupMixer()
         QSlider* fader = new QSlider(Qt::Vertical);
         fader->setRange(-60, 12);
         fader->setValue(0);
-        fader->setInvertedAppearance(true);
         fader->setFixedHeight(75);
         connect(fader, &QSlider::valueChanged, this, [this, i](int db) {
             float lin = (db <= -60) ? 0.0f : std::pow(10.0f, db / 20.0f);
@@ -394,7 +393,6 @@ void RecordModeWidget::setupMixer()
     m_masterFader = new QSlider(Qt::Vertical);
     m_masterFader->setRange(-60, 12);
     m_masterFader->setValue(0);
-    m_masterFader->setInvertedAppearance(true);
     m_masterFader->setFixedHeight(110);
     connect(m_masterFader, &QSlider::valueChanged, this, [this](int db) {
         float lin = (db <= -60) ? 0.0f : std::pow(10.0f, db / 20.0f);
