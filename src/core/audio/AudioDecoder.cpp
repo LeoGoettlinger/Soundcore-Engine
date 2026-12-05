@@ -24,11 +24,11 @@ static void extractMetadata(AVFormatContext* fmtCtx, const QString& filePath, Au
 {
     if (fmtCtx->metadata) {
         AVDictionaryEntry* tag = nullptr;
-        if ((tag = av_dict_get(fmtCtx->metadata, "title", nullptr, AV_DICT_IGNORE_CASE)))
+        if ((tag = av_dict_get(fmtCtx->metadata, "title", nullptr, 0)))
             out.title = QString::fromUtf8(tag->value);
-        if ((tag = av_dict_get(fmtCtx->metadata, "artist", nullptr, AV_DICT_IGNORE_CASE)))
+        if ((tag = av_dict_get(fmtCtx->metadata, "artist", nullptr, 0)))
             out.artist = QString::fromUtf8(tag->value);
-        if ((tag = av_dict_get(fmtCtx->metadata, "album", nullptr, AV_DICT_IGNORE_CASE)))
+        if ((tag = av_dict_get(fmtCtx->metadata, "album", nullptr, 0)))
             out.album = QString::fromUtf8(tag->value);
     }
     if (out.title.isEmpty()) {
