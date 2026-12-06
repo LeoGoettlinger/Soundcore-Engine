@@ -79,7 +79,7 @@ jobs:
         run: |
           if ! QT_QPA_PLATFORM=offscreen ctest --test-dir build --output-on-failure > ctest.log 2>&1; then
             cat ctest.log
-            LOG_TAIL=$(tail -n 60 ctest.log)
+            LOG_TAIL=$(grep -E -A 4 -B 2 'FAIL!|QFATAL|FAILED|fatal error' ctest.log | tail -n 60 || tail -n 60 ctest.log)
             LOG_TAIL="${LOG_TAIL//'%'/'%25'}"
             LOG_TAIL="${LOG_TAIL//$'\n'/'%0A'}"
             LOG_TAIL="${LOG_TAIL//$'\r'/'%0D'}"
