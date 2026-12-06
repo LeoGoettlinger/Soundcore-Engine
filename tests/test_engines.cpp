@@ -24,6 +24,7 @@
 #include "streaming/spotify/SpotifyManager.h"
 #include "streaming/tidal/TidalManager.h"
 #include "ui/StreamingBrowser.h"
+#include "ui/DjModeWidget.h"
 #include "ui/MainWindow.h"
 #include "ui/RecordModeWidget.h"
 #include "ui/TrackHeaderWidget.h"
@@ -79,6 +80,7 @@ private slots:
     void testAudioEncodeDecodeRoundTrip();
     void testAudioEncoderFinalization();
     void testMixxxDjEngine();
+    void testUnsupportedOperationsAndCompressor();
     void testAudacityRecordingAndSqliteRoundTrip();
     void testProjectSafety();
     void testUnsavedProjectProtection();
@@ -325,6 +327,81 @@ void SoundcoreTests::testMixxxDjEngine()
     QCOMPARE(dj.getPlaylistTracks("Recently Added").size(), 2);
 
     dj.shutdown();
+}
+
+void SoundcoreTests::testUnsupportedOperationsAndCompressor()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    auto input = makeSineStereo(48000, 0.25, 440.0, 0.9f);
+    const QString path = dir.filePath("loud.wav");
+    QVERIFY(AudioEncoder::encodeBuffer(path, "WAV", input, 48000, 2, 16));
+    MixxxIntegration dj;
+    QVERIFY(dj.initialize());
+    QSignalSpy djErrors(&dj, &MixxxIntegration::errorOccurred);
+    QSignalSpy broadcast(&dj, &MixxxIntegration::broadcastStarted);
+    QVERIFY(!dj.startBroadcast("example.invalid", 8000, "/mix", ""));
+    QVERIFY(!dj.isBroadcasting());
+    QCOMPARE(broadcast.size(), 0);
+    QVERIFY(dj.availableMappings().isEmpty());
+    QVERIFY(!dj.loadControllerMapping("Keyboard"));
+    QCOMPARE(djErrors.size(), 2);
+    DjModeWidget djUi(&dj);
+    bool foundDisabledBroadcast = false;
+    for (auto* button : djUi.findChildren<QPushButton*>()) {
+        if (button->text() == "LIVE STREAM") foundDisabledBroadcast = !button->isEnabled();
+    }
+    QVERIFY(foundDisabledBroadcast);
+
+    QVERIFY(dj.loadTrack(1, path));
+    dj.setCrossfader(-1.0f);
+    dj.setVolume(1, 1.0f);
+    dj.setMasterVolume(0.5f);
+    dj.play(1);
+    std::vector<float> dry(4096 * 2), wet(4096 * 2);
+    dj.renderFrames(dry.data(), 4096, 2, 48000);
+    dj.setPosition(1, 0.0);
+    QVERIFY(dj.enableEffect(1, 1, "Compressor"));
+    QVERIFY(!dj.enableEffect(1, 1, "Not an effect"));
+    dj.setEffectParameter(1, 1, "Mix", 1.0f);
+    dj.setEffectParameter(1, 1, "Depth", 1.0f);
+    dj.renderFrames(wet.data(), 4096, 2, 48000);
+    double dryEnergy = 0, wetEnergy = 0;
+    for (size_t i = 2048; i < dry.size(); ++i) {
+        dryEnergy += dry[i] * dry[i];
+        wetEnergy += wet[i] * wet[i];
+    }
+    QVERIFY(dryEnergy > 1.0);
+    QVERIFY(wetEnergy < dryEnergy * 0.75);
+    dj.shutdown();
+
+    AudacityIntegration rec;
+    QVERIFY(rec.initialize());
+    QVERIFY(rec.importAudio(0, path));
+    QVERIFY(rec.saveProject(dir.filePath("edits.sceproj")));
+    const auto samples = rec.getWaveformData(0, 5800, 400);
+    QVERIFY(!samples.isEmpty());
+    QSignalSpy recErrors(&rec, &AudacityIntegration::errorOccurred);
+    rec.splitClip(0, 0.5);
+    rec.joinClips(0);
+    QVERIFY(!rec.applyEffect(0, "Unknown Effect"));
+    QVERIFY(!rec.applyEffectToSelection("Unknown Effect"));
+    QCOMPARE(recErrors.size(), 4);
+    QCOMPARE(rec.getWaveformData(0, 5800, 400), samples);
+    QVERIFY(!rec.isProjectModified());
+    rec.shutdown();
+
+    auto& tidal = TidalManager::instance();
+    QSignalSpy tidalErrors(&tidal, &TidalManager::errorOccurred);
+    QSignalSpy paused(&tidal, &TidalManager::playbackPaused);
+    QSignalSpy position(&tidal, &TidalManager::positionChanged);
+    tidal.pause();
+    tidal.stop();
+    tidal.seek(500);
+    tidal.setVolume(0.5f);
+    QCOMPARE(tidalErrors.size(), 4);
+    QCOMPARE(paused.size(), 0);
+    QCOMPARE(position.size(), 0);
 }
 
 void SoundcoreTests::testAudacityRecordingAndSqliteRoundTrip()

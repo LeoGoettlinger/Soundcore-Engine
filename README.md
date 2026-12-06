@@ -9,14 +9,14 @@ A unified Linux desktop application combining a **4-deck DJ mixing engine** and 
 ### DJ Mode
 - 4-deck mixing with FFmpeg multi-format decoding, waveform rendering, BPM estimation, tempo/pitch control, and sync
 - Per-deck 3-band EQ (Low / Mid / High), filter, gain, 8 hotcues, loops, and crossfader assignment
-- 3 FX slots + Master FX bus with per-slot bypass toggles, effect selection, and parameter sliders (`Mix`, `Depth`, `Rate`, `Feedback`)
+- 4 per-deck FX slots with bypass toggles, effect selection, and parameter sliders (`Mix`, `Depth`, `Rate`, `Feedback`); the Master tab provides quick controls, not a master FX bus
 - Master mix recording to WAV/FLAC/MP3/OGG/M4A/AIFF
 - Local music library scanner and crate/browser integration
 
 ### Recording Mode
-- Multi-track recording and playback powered by PortAudio + lock-free ring buffers
-- Non-destructive multi-track editing (cut, copy, paste, split, undo/redo)
-- Per-track FX rack with dynamic per-effect parameter controls (`Amplify`, `Normalize`, `Fade In`, `Fade Out`, `EQ`, `Compressor`, `Reverb`, `Delay`, `Noise Reduction`)
+- Multi-track recording and playback through PortAudio
+- In-memory multi-track editing (cut, copy, paste, undo/redo); edits modify samples and use snapshot-based undo
+- Per-track FX rack with dynamic per-effect parameter controls (`Amplify`, `Normalize`, `Fade In`, `Fade Out`, `Low Pass Filter`, `High Pass Filter`, `Compressor`, `Reverb`, `Delay`, `Noise Reduction`)
 - Multi-format import & export via FFmpeg (`WAV`, `FLAC`, `MP3`, `OGG`, `M4A`, `AIFF`)
 - SQLite-backed Soundcore project save/load (`.sceproj`); older Soundcore-generated `.aup3` files can still be opened. Native Audacity `.aup3` projects are **not** supported.
 
@@ -27,13 +27,13 @@ A unified Linux desktop application combining a **4-deck DJ mixing engine** and 
 - JSON preset save/load and Linux udev rules (`packaging/linux/60-soundcore-mixcast4.rules`)
 
 ### Streaming Integration
-- **Spotify**: OAuth2 PKCE / client credentials auth, catalog search, track/album/playlist lookup, cover art & preview/stream playback
-- **Tidal**: OAuth2 PKCE / client auth, catalog search, track metadata & stream playback
+- **Spotify**: OAuth2 PKCE, catalog search, and previews when the service supplies a preview URL; Spotify Connect playback uses an external Connect device rather than a DJ deck
+- **Tidal**: OAuth2 PKCE, catalog search and experimental stream lookup/download; API access, formats and playback require verification with a real account
 - Unified `StreamingBrowser` available across DJ and Recording workflows
 
 ### Technical
 - **Qt 6 Widgets** native desktop UI with dark QSS theme (`resources/themes/dark.qss`)
-- **Real-time Audio Engine** using PortAudio duplex/output fallback, lock-free `RingBuffer`, `libsoxr` resampling, and `FFmpeg` codecs
+- **Audio Engine** using PortAudio duplex/output fallback, a `RingBuffer` utility, `libsoxr` resampling, and `FFmpeg` codecs. Recording and DJ mix encoding currently allocate and perform I/O in audio callbacks, so real-time safety and low-latency performance are not guaranteed.
 - **Settings Persistence** via INI configuration (`~/.config/SoundcoreEngine/settings.ini`)
 - **GPLv3** open-source license
 
@@ -134,16 +134,22 @@ Configurable sections in **Settings**:
 - **Streaming**: Spotify & Tidal Client ID / Secret and audio quality
 - **Paths & UI**: Default library / recording directories and theme (`dark`)
 
-## Mixcast 4 Channel Mapping
+## Limitations and Mixcast 4 mapping
 
-| Channel | Source | DJ Mode | Recording Mode |
-|---------|--------|---------|----------------|
-| 1-4 | Mic 1-4 | Deck 1-4 Input | Track 1-4 |
-| 5-6 | USB In 1-2 | Deck 3-4 Input | Track 5-6 |
-| 7 | Bluetooth | Aux Input | Track 7 |
-| 8-11 | Soundpad 1-4 | Sampler Decks | Track 8-11 |
-| 12 | Line In (TRRS) | Deck 4 Input | Track 12 |
-| 13-14 | Mix-Minus L/R | Broadcast Out | Track 13-14 |
+- Live broadcasting and DJ controller mappings are not implemented. The Live Stream button is disabled; the application does not report a broadcast as active.
+- Clip splitting and joining are not implemented. Existing cut/paste and effects modify track samples and are undoable, not non-destructive clip edits.
+- Native Audacity project files cannot be opened or saved. Older Soundcore files that used the `.aup3` extension are supported only when they match Soundcore's own schema.
+- Project and device sample rates must match during recording/playback; mismatches stop transport with an error. Export resampling is supported.
+- Mixcast HID commands and the channel labels below require verification on real hardware. They are default logical input assignments, not a guarantee of the audio device's physical channel order. DJ decks play loaded audio; they are not mapped to these live inputs.
+
+| Track | Default input label |
+|-------|---------------------|
+| 1–4 | Mic 1–4 |
+| 5–6 | USB In 1–2 |
+| 7 | Bluetooth |
+| 8–11 | Soundpad 1–4 |
+| 12 | Line In |
+| 13–14 | Mix-Minus L/R |
 
 ## License
 

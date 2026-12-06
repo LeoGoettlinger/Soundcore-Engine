@@ -413,7 +413,7 @@ void TidalManager::play(const QString& trackId, const QString& title, const QStr
     req.setRawHeader("Authorization", "Bearer " + m_accessToken.toUtf8());
 
     QNetworkReply* reply = m_networkManager->get(req);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, trackId, title, requestId]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, title, requestId]() {
         if (reply->error() != QNetworkReply::NoError) {
             emit errorOccurred("Tidal stream lookup failed: " + reply->errorString());
             emit streamFailed(requestId);
@@ -432,7 +432,7 @@ void TidalManager::play(const QString& trackId, const QString& title, const QStr
         }
         QString streamUrl = urls.first().toString();
         QNetworkReply* dlReply = m_networkManager->get(QNetworkRequest(QUrl(streamUrl)));
-        connect(dlReply, &QNetworkReply::finished, this, [this, dlReply, trackId, title, requestId]() {
+        connect(dlReply, &QNetworkReply::finished, this, [this, dlReply, title, requestId]() {
             QString error;
             if (dlReply->error() != QNetworkReply::NoError) {
                 error = "Tidal audio download failed: " + dlReply->errorString();
@@ -447,8 +447,9 @@ void TidalManager::play(const QString& trackId, const QString& title, const QStr
                     QString path = file.fileName();
                     file.setAutoRemove(false);
                     file.close();
+                    // This only makes a file available. Playback begins later
+                    // when a caller successfully loads it into a deck.
                     emit streamReady(path, title, requestId);
-                    emit playbackStarted(trackId);
                 }
             }
             if (!error.isEmpty()) {
@@ -463,20 +464,22 @@ void TidalManager::play(const QString& trackId, const QString& title, const QStr
 
 void TidalManager::pause()
 {
-    emit playbackPaused();
+    emit errorOccurred(tr("Tidal playback is controlled by the deck, not the Tidal service."));
 }
 
 void TidalManager::stop()
 {
-    emit playbackStopped();
+    emit errorOccurred(tr("Tidal playback is controlled by the deck, not the Tidal service."));
 }
 
 void TidalManager::seek(int position)
 {
-    emit positionChanged(position);
+    Q_UNUSED(position);
+    emit errorOccurred(tr("Tidal playback is controlled by the deck, not the Tidal service."));
 }
 
 void TidalManager::setVolume(float volume)
 {
     Q_UNUSED(volume);
+    emit errorOccurred(tr("Tidal playback is controlled by the deck, not the Tidal service."));
 }

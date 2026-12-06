@@ -131,6 +131,9 @@ struct EffectSlot {
     std::vector<float> delayBuf;
     size_t delayWritePos = 0;
     double lfoPhase = 0.0;
+    float compressorEnvelope = 0.0f;
+    float compressorAttack = 0.0f;
+    float compressorRelease = 0.0f;
     Biquad filter;
 };
 
@@ -271,8 +274,6 @@ struct MixxxIntegration::Impl {
     QString recordingPath;
     AudioEncoder encoder;
     QMutex recordMutex;
-
-    bool broadcasting = false;
 
     QVector<LibraryTrack> library;
     QTimer* uiTimer = nullptr;
@@ -884,7 +885,8 @@ QStringList MixxxIntegration::availableEffects() const
 
 bool MixxxIntegration::enableEffect(int deck, int effectSlot, const QString& effectName)
 {
-    if (deck < 1 || deck > 4 || effectSlot < 1 || effectSlot > 4)
+    if (deck < 1 || deck > 4 || effectSlot < 1 || effectSlot > 4 ||
+        (!effectName.isEmpty() && !availableEffects().contains(effectName)))
         return false;
 
     QMutexLocker locker(&pimpl->mutex);
@@ -893,6 +895,7 @@ bool MixxxIntegration::enableEffect(int deck, int effectSlot, const QString& eff
     slot.enabled = !effectName.isEmpty();
     std::fill(slot.delayBuf.begin(), slot.delayBuf.end(), 0.0f);
     slot.delayWritePos = 0;
+    slot.compressorEnvelope = 0.0f;
     slot.filter.setLowPass(48000.0, 1200.0, 1.2);
     return true;
 }
@@ -974,38 +977,34 @@ bool MixxxIntegration::isRecording() const
 
 bool MixxxIntegration::startBroadcast(const QString& server, int port, const QString& mount, const QString& password)
 {
+    Q_UNUSED(server);
+    Q_UNUSED(port);
+    Q_UNUSED(mount);
     Q_UNUSED(password);
-    if (pimpl->broadcasting)
-        return false;
-
-    pimpl->broadcasting = true;
-    emit broadcastStarted();
-    qInfo() << "Broadcast session active for" << server << ":" << port << mount;
-    return true;
+    emit errorOccurred(tr("Live broadcasting is not supported yet."));
+    return false;
 }
 
 void MixxxIntegration::stopBroadcast()
 {
-    if (!pimpl->broadcasting)
-        return;
-    pimpl->broadcasting = false;
-    emit broadcastStopped();
+    // There is no active broadcast backend to stop.
 }
 
 bool MixxxIntegration::isBroadcasting() const
 {
-    return pimpl->broadcasting;
+    return false;
 }
 
 bool MixxxIntegration::loadControllerMapping(const QString& mappingName)
 {
-    qInfo() << "Loaded controller mapping:" << mappingName;
-    return true;
+    Q_UNUSED(mappingName);
+    emit errorOccurred(tr("DJ controller mappings are not supported yet."));
+    return false;
 }
 
 QStringList MixxxIntegration::availableMappings() const
 {
-    return QStringList() << "Mixcast4" << "Generic MIDI" << "Keyboard";
+    return {};
 }
 
 void MixxxIntegration::renderFrames(float* output, int frames, int outChannels, double sampleRate)
@@ -1039,6 +1038,13 @@ void MixxxIntegration::renderFrames(float* output, int frames, int outChannels, 
 
             double loopStartFrame = d.loopStart * (totalFrames - 1);
             double loopEndFrame = d.loopEnd * (totalFrames - 1);
+            for (auto& fx : d.effects) {
+                if (fx.enabled && fx.name == "Compressor") {
+                    const double sr = std::isfinite(sampleRate) ? std::max(1.0, sampleRate) : 48000.0;
+                    fx.compressorAttack = static_cast<float>(std::exp(-1.0 / (sr * 0.003)));
+                    fx.compressorRelease = static_cast<float>(std::exp(-1.0 / (sr * (0.05 + fx.rate * 0.45))));
+                }
+            }
 
             for (int f = 0; f < frames; ++f) {
                 if (d.framePos >= totalFrames - 1) {
@@ -1119,6 +1125,18 @@ void MixxxIntegration::renderFrames(float* output, int frames, int outChannels, 
                         fx.delayWritePos = (fx.delayWritePos + 1) % bufFrames;
                         sL = sL * (1.0f - fx.mix * 0.5f) + dL * (fx.mix * 0.5f);
                         sR = sR * (1.0f - fx.mix * 0.5f) + dR * (fx.mix * 0.5f);
+                    } else if (fx.name == "Compressor") {
+                        // Stereo-linked peak detector avoids shifting the image.
+                        const float level = std::max(std::abs(sL), std::abs(sR));
+                        const float coeff = level > fx.compressorEnvelope ? fx.compressorAttack : fx.compressorRelease;
+                        fx.compressorEnvelope = coeff * fx.compressorEnvelope + (1.0f - coeff) * level;
+                        const float threshold = 0.9f - 0.65f * fx.depth;
+                        const float ratio = 2.0f + 6.0f * fx.depth;
+                        const float gain = fx.compressorEnvelope > threshold
+                            ? std::pow(fx.compressorEnvelope / threshold, 1.0f / ratio - 1.0f) : 1.0f;
+                        const float wetGain = 1.0f - fx.mix + fx.mix * gain;
+                        sL *= wetGain;
+                        sR *= wetGain;
                     } else if (fx.name == "Filter") {
                         fx.filter.setLowPass(sampleRate, 150.0 + fx.rate * 15000.0, 0.8 + fx.depth * 5.0);
                         float fL = fx.filter.process(sL, 0);

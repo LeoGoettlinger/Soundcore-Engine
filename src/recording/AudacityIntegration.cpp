@@ -1144,28 +1144,15 @@ void AudacityIntegration::deleteSelection()
 
 void AudacityIntegration::splitClip(int trackIndex, double position)
 {
-    // Insert a tiny zero-crossing silence marker / split region at position
-    QMutexLocker locker(&pimpl->mutex);
-    if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
-        return;
-    auto& s = pimpl->tracks[trackIndex].samples;
-    size_t totalFrames = s.size() / 2;
-    size_t f = static_cast<size_t>(qBound(0.0, position, 1.0) * totalFrames);
-    if (f > 2 && f + 2 < totalFrames) {
-        pimpl->pushUndo();
-        // Smooth 2-frame fade out/in at split point
-        s[(f - 1) * 2] *= 0.5f;
-        s[(f - 1) * 2 + 1] *= 0.5f;
-        s[f * 2] = 0.0f;
-        s[f * 2 + 1] = 0.0f;
-        s[(f + 1) * 2] *= 0.5f;
-        s[(f + 1) * 2 + 1] *= 0.5f;
-    }
+    Q_UNUSED(trackIndex);
+    Q_UNUSED(position);
+    emit errorOccurred(tr("Clip splitting is not supported yet; the track was not changed."));
 }
 
 void AudacityIntegration::joinClips(int trackIndex)
 {
     Q_UNUSED(trackIndex);
+    emit errorOccurred(tr("Clip joining is not supported yet; the track was not changed."));
 }
 
 bool AudacityIntegration::undo()
@@ -1237,6 +1224,10 @@ QStringList AudacityIntegration::availableEffects() const
 
 bool AudacityIntegration::applyEffect(int trackIndex, const QString& effectName, const QMap<QString, QVariant>& parameters)
 {
+    if (!availableEffects().contains(effectName)) {
+        emit errorOccurred(tr("Unsupported recording effect: %1").arg(effectName));
+        return false;
+    }
     {
         QMutexLocker locker(&pimpl->mutex);
         if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
@@ -1253,6 +1244,10 @@ bool AudacityIntegration::applyEffect(int trackIndex, const QString& effectName,
 
 bool AudacityIntegration::applyEffectToSelection(const QString& effectName, const QMap<QString, QVariant>& parameters)
 {
+    if (!availableEffects().contains(effectName)) {
+        emit errorOccurred(tr("Unsupported recording effect: %1").arg(effectName));
+        return false;
+    }
     int trackIdx = -1;
     {
         QMutexLocker locker(&pimpl->mutex);

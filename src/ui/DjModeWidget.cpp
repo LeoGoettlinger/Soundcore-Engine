@@ -271,15 +271,8 @@ void DjModeWidget::setupTransportControls()
     btnLayout->addWidget(m_recordButton);
 
     m_broadcastButton = new QPushButton(tr("LIVE STREAM"));
-    m_broadcastButton->setCheckable(true);
-    m_broadcastButton->setStyleSheet("QPushButton { background: #2a2a2a; color: #fff; border: 1px solid #444; padding: 6px 14px; border-radius: 4px; }"
-                                     "QPushButton:checked { background: #00aa00; color: #fff; }");
-    connect(m_broadcastButton, &QPushButton::toggled, this, [this](bool on) {
-        if (m_mixxx) {
-            if (on) m_mixxx->startBroadcast("localhost", 8000, "/stream", "password");
-            else m_mixxx->stopBroadcast();
-        }
-    });
+    m_broadcastButton->setEnabled(false);
+    m_broadcastButton->setToolTip(tr("Live broadcasting is not supported yet."));
     btnLayout->addWidget(m_broadcastButton);
     layout->addLayout(btnLayout);
 }
