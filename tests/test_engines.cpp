@@ -331,6 +331,17 @@ void SoundcoreTests::testUnsavedProjectProtection()
     QVERIFY(rec.isProjectModified());
     QVERIFY(rec.saveProject());
     QVERIFY(!rec.isProjectModified());
+    bool activePromptSeen = false;
+    QTimer::singleShot(0, &widget, [&]() {
+        auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+        if (box && box->button(QMessageBox::Cancel)) {
+            activePromptSeen = true;
+            box->button(QMessageBox::Cancel)->click();
+        }
+    });
+    QVERIFY(!widget.confirmProjectChange());
+    QVERIFY(activePromptSeen);
+    QVERIFY(rec.isRecording());
     auto input = makeSineStereo(48000, 0.02, 330);
     std::vector<float> output(input.size());
     rec.processAudio(input.data(), 2, output.data(), 2, static_cast<int>(input.size() / 2), 48000);
@@ -495,6 +506,34 @@ void SoundcoreTests::testRecordingModeAndProjectUi()
     }
     QVERIFY(muteChecked);
     QVERIFY(!armChecked);
+
+    // Closing the main window must use the same save/discard/cancel guard.
+    rec->setTrackName(0, "Unsaved rename");
+    bool closePromptSeen = false;
+    QTimer::singleShot(0, &window, [&]() {
+        auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+        if (box && box->button(QMessageBox::Cancel)) {
+            closePromptSeen = true;
+            box->button(QMessageBox::Cancel)->click();
+        }
+    });
+    QCloseEvent cancelledClose;
+    QApplication::sendEvent(&window, &cancelledClose);
+    QVERIFY(closePromptSeen);
+    QVERIFY(!cancelledClose.isAccepted());
+    QVERIFY(rec->isProjectModified());
+    closePromptSeen = false;
+    QTimer::singleShot(0, &window, [&]() {
+        auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+        if (box && box->button(QMessageBox::Discard)) {
+            closePromptSeen = true;
+            box->button(QMessageBox::Discard)->click();
+        }
+    });
+    QCloseEvent discardClose;
+    QApplication::sendEvent(&window, &discardClose);
+    QVERIFY(closePromptSeen);
+    QVERIFY(discardClose.isAccepted());
 }
 
 void SoundcoreTests::testRecordingExportSampleRate()

@@ -516,9 +516,9 @@ bool RecordModeWidget::saveProjectDialog(bool saveAs)
 
 bool RecordModeWidget::confirmProjectChange()
 {
-    if (!m_audacity || !m_audacity->isProjectModified()) return true;
+    if (!m_audacity || (!m_audacity->isProjectModified() && !m_audacity->isRecording())) return true;
     const auto choice = QMessageBox::warning(this, tr("Unsaved recording project"),
-        tr("Save changes to the recording project before continuing?"),
+        tr("Save the recording project before continuing? An active recording will be stopped."),
         QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);
     if (choice == QMessageBox::Cancel) return false;
     if (choice == QMessageBox::Discard) return true;
