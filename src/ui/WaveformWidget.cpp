@@ -15,6 +15,7 @@ WaveformWidget::WaveformWidget(QWidget* parent)
     setMinimumHeight(80);
     setMouseTracking(true);
     setFocusPolicy(Qt::StrongFocus);
+    setToolTip(tr("Click to seek; Shift-drag to select a range."));
 }
 
 WaveformWidget::~WaveformWidget() = default;
@@ -207,6 +208,16 @@ void WaveformWidget::mousePressEvent(QMouseEvent* event)
     double localX = event->position().x() / double(width() - 1);
     double pos = qBound(0.0, startNorm + localX * span, 1.0);
 
+    if (event->modifiers() & Qt::ShiftModifier) {
+        m_selectionAnchor = pos;
+        m_selectionStart = m_selectionEnd = pos;
+        m_draggingSelection = true;
+        m_dragHandle = 4;
+        emit selectionChanged(pos, pos);
+        update();
+        return;
+    }
+
     int playheadX = static_cast<int>(((m_playheadPos - startNorm) / span) * (width() - 1));
     if (qAbs(event->position().x() - playheadX) <= 5) {
         m_draggingPlayhead = true;
@@ -256,6 +267,9 @@ void WaveformWidget::mouseMoveEvent(QMouseEvent* event)
             m_selectionStart = qMin(pos, m_selectionEnd - 0.001);
         } else if (m_dragHandle == 2) {
             m_selectionEnd = qMax(pos, m_selectionStart + 0.001);
+        } else if (m_dragHandle == 4) {
+            m_selectionStart = std::min(m_selectionAnchor, pos);
+            m_selectionEnd = std::max(m_selectionAnchor, pos);
         } else if (m_dragHandle == 3) {
             double newStart = pos - selWidth / 2.0;
             double newEnd = pos + selWidth / 2.0;

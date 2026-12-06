@@ -40,10 +40,19 @@ RecordModeWidget::RecordModeWidget(AudacityIntegration* audacity, QWidget* paren
                     .arg(secs, 4, 'f', 1, QChar('0')));
             }
         });
-        connect(m_audacity, &AudacityIntegration::projectCreated, this, &RecordModeWidget::refreshTrackState);
-        connect(m_audacity, &AudacityIntegration::projectOpened, this, &RecordModeWidget::refreshTrackState);
+        auto projectChanged = [this]() {
+            m_selectedTrack = 0;
+            if (m_mainWaveform) m_mainWaveform->clear();
+            refreshTrackState();
+        };
+        connect(m_audacity, &AudacityIntegration::projectCreated, this, projectChanged);
+        connect(m_audacity, &AudacityIntegration::projectOpened, this, projectChanged);
         connect(m_audacity, &AudacityIntegration::trackAdded, this, &RecordModeWidget::refreshTrackState);
-        connect(m_audacity, &AudacityIntegration::trackRemoved, this, &RecordModeWidget::refreshTrackState);
+        connect(m_audacity, &AudacityIntegration::trackRemoved, this, [this](int track) {
+            if (track < m_selectedTrack) --m_selectedTrack;
+            refreshTrackState();
+        });
+        connect(m_audacity, &AudacityIntegration::tracksRestored, this, &RecordModeWidget::refreshTrackState);
         refreshTrackState();
         connect(m_audacity, &AudacityIntegration::trackWaveformChanged, this, [this](int track) {
             if (track == m_selectedTrack) refreshSelectedTrackWaveform();
@@ -256,6 +265,7 @@ void RecordModeWidget::setupTimeline()
             this, [this](const QModelIndex& cur, const QModelIndex&) {
                 if (cur.isValid()) {
                     m_selectedTrack = cur.row();
+                    if (m_audacity) m_audacity->setSelectedTrack(m_selectedTrack);
                     refreshSelectedTrackWaveform();
                 }
             });
@@ -465,6 +475,11 @@ void RecordModeWidget::refreshTrackState()
     const int count = m_audacity->trackCount();
     createTrack(count);
     m_selectedTrack = count > 0 ? std::clamp(m_selectedTrack, 0, count - 1) : 0;
+    if (count > 0) {
+        m_audacity->setSelectedTrack(m_selectedTrack);
+        m_trackView->selectionModel()->setCurrentIndex(m_trackModel->index(m_selectedTrack, 0),
+                                                        QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    }
     for (int i = 0; i < m_trackStrips.size(); ++i) {
         const bool exists = i < count;
         m_trackStrips[i]->setEnabled(exists);

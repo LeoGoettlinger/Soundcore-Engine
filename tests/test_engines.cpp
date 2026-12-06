@@ -7,6 +7,7 @@
 #include <QTableView>
 #include <QMessageBox>
 #include <QAbstractButton>
+#include <QMouseEvent>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -28,6 +29,7 @@
 #include "ui/MainWindow.h"
 #include "ui/RecordModeWidget.h"
 #include "ui/TrackHeaderWidget.h"
+#include "ui/WaveformWidget.h"
 
 class DelayedTokenReply : public QNetworkReply
 {
@@ -87,6 +89,7 @@ private slots:
     void testRecordingExportSampleRate();
     void testRecordingInputSafety();
     void testRecordingTransportTransitions();
+    void testRecordingEditingAndHistory();
     void testRecordingModeAndProjectUi();
     void testStreamingPkceAndParsing();
     void testOAuthCallbackValidation();
@@ -688,6 +691,108 @@ void SoundcoreTests::testRecordingTransportTransitions()
     QCOMPARE(playbackStopped.size(), 0);
     QVERIFY(rec.isPlaying());
     rec.stop();
+    rec.shutdown();
+}
+
+void SoundcoreTests::testRecordingEditingAndHistory()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString firstFile = dir.filePath("first.wav");
+    const QString secondFile = dir.filePath("second.wav");
+    QVERIFY(AudioEncoder::encodeBuffer(firstFile, "WAV", makeSineStereo(48000, 0.1, 330), 48000, 2, 16));
+    QVERIFY(AudioEncoder::encodeBuffer(secondFile, "WAV", makeSineStereo(48000, 0.1, 770), 48000, 2, 16));
+    AudacityIntegration rec;
+    QVERIFY(rec.initialize());
+    RecordModeWidget widget(&rec);
+    auto* table = widget.findChild<QTableView*>();
+    auto* wave = widget.findChild<WaveformWidget*>();
+    QVERIFY(table);
+    QVERIFY(wave);
+    wave->resize(1001, 100);
+    QVERIFY(rec.addTrack(2));
+    QCOMPARE(table->model()->rowCount(), 2);
+    QVERIFY(rec.importAudio(0, firstFile));
+    QVERIFY(rec.importAudio(1, secondFile));
+    const auto first = rec.getWaveformData(0, 0, 10000);
+    const auto second = rec.getWaveformData(1, 0, 10000);
+    QCOMPARE(first.size(), second.size());
+    QVERIFY(!first.isEmpty());
+
+    // Merely selecting a different table row must target editing at that track.
+    table->selectionModel()->setCurrentIndex(table->model()->index(1, 0),
+                                             QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
+    // Shift-drag creates a range, including in reverse direction.
+    const QPointF from(wave->width() * 0.75, 40), to(wave->width() * 0.25, 40);
+    QMouseEvent press(QEvent::MouseButtonPress, from, Qt::LeftButton, Qt::LeftButton, Qt::ShiftModifier);
+    QMouseEvent move(QEvent::MouseMove, to, Qt::NoButton, Qt::LeftButton, Qt::ShiftModifier);
+    QMouseEvent release(QEvent::MouseButtonRelease, to, Qt::LeftButton, Qt::NoButton, Qt::ShiftModifier);
+    QApplication::sendEvent(wave, &press);
+    QApplication::sendEvent(wave, &move);
+    QApplication::sendEvent(wave, &release);
+    rec.cut();
+    QCOMPARE(rec.getWaveformData(0, 0, 10000), first);
+    const auto cutTrack = rec.getWaveformData(1, 0, 10000);
+    QVERIFY(cutTrack.size() < second.size() * 3 / 4);
+    QVERIFY(cutTrack.size() > second.size() / 4);
+
+    // An unrelated mixer edit after the cut survives undo and redo.
+    rec.setTrackName(1, "Edited later");
+    rec.setTrackVolume(1, 0.5f);
+    QVERIFY(rec.undo());
+    QCOMPARE(rec.getWaveformData(1, 0, 10000), second);
+    QCOMPARE(rec.trackName(1), QString("Edited later"));
+    QCOMPARE(rec.trackVolume(1), 0.5f);
+    QVERIFY(rec.redo());
+    QCOMPARE(rec.getWaveformData(1, 0, 10000), cutTrack);
+    QCOMPARE(rec.trackName(1), QString("Edited later"));
+
+    // Structure restoration refreshes the table and preserves properties by
+    // identity, not by a shifted track index.
+    QVERIFY(rec.removeTrack(0));
+    QCOMPARE(table->model()->rowCount(), 1);
+    rec.setTrackName(0, "Remaining");
+    rec.setTrackMute(0, true);
+    QVERIFY(rec.undo());
+    QCOMPARE(table->model()->rowCount(), 2);
+    QCOMPARE(rec.trackName(1), QString("Remaining"));
+    QVERIFY(rec.isTrackMuted(1));
+    QCOMPARE(rec.getWaveformData(0, 0, 10000), first);
+    QCOMPARE(rec.getWaveformData(1, 0, 10000), cutTrack);
+    QVERIFY(rec.redo());
+    QCOMPARE(table->model()->rowCount(), 1);
+    QCOMPARE(rec.trackName(0), QString("Remaining"));
+
+    QVERIFY(rec.createProject(48000, 2));
+    QVERIFY(rec.addTrack(1));
+    QCOMPARE(table->model()->rowCount(), 2);
+    QVERIFY(rec.undo());
+    QCOMPARE(table->model()->rowCount(), 1);
+    QVERIFY(rec.redo());
+    QCOMPARE(table->model()->rowCount(), 2);
+    QVERIFY(!rec.addTrack(3));
+
+    // Snapshot restores cannot erase samples while callbacks are recording.
+    QSignalSpy errors(&rec, &AudacityIntegration::errorOccurred);
+    QVERIFY(rec.startRecording());
+    const auto input = makeSineStereo(48000, 0.02, 440);
+    std::vector<float> output(input.size());
+    rec.processAudio(input.data(), 2, output.data(), 2, static_cast<int>(input.size() / 2), 48000);
+    const auto recorded = rec.getWaveformData(0, 0, 100);
+    QVERIFY(!recorded.isEmpty());
+    QVERIFY(!rec.undo());
+    QVERIFY(!rec.redo());
+    QVERIFY(!rec.removeTrack(0));
+    QVERIFY(!rec.addTrack());
+    QVERIFY(!rec.applyEffect(0, "Amplify"));
+    rec.deleteSelection();
+    rec.paste();
+    QVERIFY(errors.size() >= 7);
+    QCOMPARE(rec.getWaveformData(0, 0, 100), recorded);
+    QVERIFY(rec.isRecording());
+    rec.stopRecording();
+    QVERIFY(rec.undo());
+    QVERIFY(rec.getWaveformData(0, 0, 100).isEmpty());
     rec.shutdown();
 }
 

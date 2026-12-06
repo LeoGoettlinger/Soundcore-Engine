@@ -27,6 +27,9 @@
 namespace {
 
 struct RecTrack {
+    // Session-local identity lets history preserve later mixer changes even
+    // when tracks are inserted or removed. It is not part of the file format.
+    QUuid id = QUuid::createUuid();
     QString name;
     bool armed = false;
     bool muted = false;
@@ -214,6 +217,30 @@ struct AudacityIntegration::Impl {
         if (undoStack.size() > 25)
             undoStack.removeFirst();
         redoStack.clear();
+    }
+
+    void restoreTracks(QVector<RecTrack> restored)
+    {
+        // Mixer and routing controls are not history entries. Keep their
+        // current values on tracks that survive an audio/structural undo.
+        for (auto& dest : restored) {
+            for (const auto& current : tracks) {
+                if (dest.id != current.id) continue;
+                dest.name = current.name;
+                dest.armed = current.armed;
+                dest.muted = current.muted;
+                dest.solo = current.solo;
+                dest.monitorMode = current.monitorMode;
+                dest.volume = current.volume;
+                dest.pan = current.pan;
+                dest.inputChannel = current.inputChannel;
+                dest.lastLevel = current.lastLevel;
+                break;
+            }
+        }
+        tracks = std::move(restored);
+        selectedTrack = tracks.isEmpty() ? 0 : std::clamp(selectedTrack, 0, static_cast<int>(tracks.size()) - 1);
+        recomputeDuration();
     }
 
     void recomputeDuration()
@@ -407,6 +434,9 @@ bool AudacityIntegration::createProject(int sampleRate, int channels)
         pimpl->savedRevision = ++pimpl->revision;
         pimpl->projectDuration = 0.0;
         pimpl->playheadFrame = 0;
+        pimpl->selectedTrack = 0;
+        pimpl->selectionStartNorm = pimpl->selectionEndNorm = 0.0;
+        pimpl->clipboardSamples.clear();
         pimpl->recording = false;
         pimpl->playing = false;
 
@@ -499,6 +529,9 @@ bool AudacityIntegration::openProject(const QString& filePath)
         ++pimpl->projectGeneration;
         pimpl->savedRevision = ++pimpl->revision;
         pimpl->playheadFrame = 0;
+        pimpl->selectedTrack = 0;
+        pimpl->selectionStartNorm = pimpl->selectionEndNorm = 0.0;
+        pimpl->clipboardSamples.clear();
         pimpl->recomputeDuration();
     }
 
@@ -638,15 +671,24 @@ int AudacityIntegration::trackCount() const
 
 bool AudacityIntegration::addTrack(int channels)
 {
+    if (channels != 1 && channels != 2) {
+        emit errorOccurred(tr("Tracks must be mono or stereo."));
+        return false;
+    }
     int idx = 0;
     {
         QMutexLocker locker(&pimpl->mutex);
+        if (pimpl->recording) {
+            locker.unlock();
+            emit errorOccurred(tr("Stop or pause recording before editing tracks."));
+            return false;
+        }
+        pimpl->pushUndo();
         RecTrack track;
         track.name = tr("Track %1").arg(pimpl->tracks.size() + 1);
         track.channels = channels;
         track.inputChannel = pimpl->tracks.size();
         pimpl->tracks.append(track);
-        ++pimpl->revision;
         idx = pimpl->tracks.size() - 1;
     }
     emit trackAdded(idx);
@@ -659,8 +701,16 @@ bool AudacityIntegration::removeTrack(int trackIndex)
         QMutexLocker locker(&pimpl->mutex);
         if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
             return false;
+        if (pimpl->recording) {
+            locker.unlock();
+            emit errorOccurred(tr("Stop or pause recording before editing tracks."));
+            return false;
+        }
         pimpl->pushUndo();
         pimpl->tracks.removeAt(trackIndex);
+        if (trackIndex < pimpl->selectedTrack) --pimpl->selectedTrack;
+        if (pimpl->selectedTrack >= pimpl->tracks.size())
+            pimpl->selectedTrack = std::max(0, static_cast<int>(pimpl->tracks.size()) - 1);
         pimpl->recomputeDuration();
     }
     emit trackRemoved(trackIndex);
@@ -1010,6 +1060,11 @@ bool AudacityIntegration::importAudio(int trackIndex, const QString& filePath, d
     int targetSr = 48000;
     {
         QMutexLocker locker(&pimpl->mutex);
+        if (pimpl->recording) {
+            locker.unlock();
+            emit errorOccurred(tr("Stop or pause recording before editing tracks."));
+            return false;
+        }
         if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
             return false;
         targetSr = pimpl->sampleRate;
@@ -1023,6 +1078,11 @@ bool AudacityIntegration::importAudio(int trackIndex, const QString& filePath, d
 
     {
         QMutexLocker locker(&pimpl->mutex);
+        if (pimpl->recording) {
+            locker.unlock();
+            emit errorOccurred(tr("Stop or pause recording before editing tracks."));
+            return false;
+        }
         if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
             return false;
         pimpl->pushUndo();
@@ -1067,6 +1127,13 @@ QVector<float> AudacityIntegration::getWaveformPeaks(int trackIndex, int numPeak
     if (trackIndex < 0 || trackIndex >= pimpl->tracks.size() || numPeaks <= 0)
         return {};
     return AudioDecoder::computeWaveformPeaks(pimpl->tracks[trackIndex].samples, 2, numPeaks);
+}
+
+void AudacityIntegration::setSelectedTrack(int trackIndex)
+{
+    QMutexLocker locker(&pimpl->mutex);
+    if (trackIndex >= 0 && trackIndex < pimpl->tracks.size())
+        pimpl->selectedTrack = trackIndex;
 }
 
 void AudacityIntegration::setSelection(double start, double end)
@@ -1115,6 +1182,11 @@ void AudacityIntegration::paste()
     int trackIdx = -1;
     {
         QMutexLocker locker(&pimpl->mutex);
+        if (pimpl->recording) {
+            locker.unlock();
+            emit errorOccurred(tr("Stop or pause recording before editing tracks."));
+            return;
+        }
         if (pimpl->clipboardSamples.empty() || pimpl->selectedTrack < 0 || pimpl->selectedTrack >= pimpl->tracks.size())
             return;
         pimpl->pushUndo();
@@ -1132,6 +1204,11 @@ void AudacityIntegration::deleteSelection()
     int trackIdx = -1;
     {
         QMutexLocker locker(&pimpl->mutex);
+        if (pimpl->recording) {
+            locker.unlock();
+            emit errorOccurred(tr("Stop or pause recording before editing tracks."));
+            return;
+        }
         if (pimpl->selectedTrack < 0 || pimpl->selectedTrack >= pimpl->tracks.size())
             return;
         trackIdx = pimpl->selectedTrack;
@@ -1166,6 +1243,11 @@ bool AudacityIntegration::undo()
     int count = 0;
     {
         QMutexLocker locker(&pimpl->mutex);
+        if (pimpl->recording) {
+            locker.unlock();
+            emit errorOccurred(tr("Stop or pause recording before editing tracks."));
+            return false;
+        }
         if (pimpl->undoStack.isEmpty())
             return false;
         UndoSnapshot cur;
@@ -1175,11 +1257,11 @@ bool AudacityIntegration::undo()
 
         UndoSnapshot prev = std::move(pimpl->undoStack.last());
         pimpl->undoStack.removeLast();
-        pimpl->tracks = std::move(prev.tracks);
+        pimpl->restoreTracks(std::move(prev.tracks));
         ++pimpl->revision;
-        pimpl->projectDuration = prev.duration;
         count = pimpl->tracks.size();
     }
+    emit tracksRestored();
     for (int i = 0; i < count; ++i) emit trackWaveformChanged(i);
     return true;
 }
@@ -1189,6 +1271,11 @@ bool AudacityIntegration::redo()
     int count = 0;
     {
         QMutexLocker locker(&pimpl->mutex);
+        if (pimpl->recording) {
+            locker.unlock();
+            emit errorOccurred(tr("Stop or pause recording before editing tracks."));
+            return false;
+        }
         if (pimpl->redoStack.isEmpty())
             return false;
         UndoSnapshot cur;
@@ -1198,11 +1285,11 @@ bool AudacityIntegration::redo()
 
         UndoSnapshot next = std::move(pimpl->redoStack.last());
         pimpl->redoStack.removeLast();
-        pimpl->tracks = std::move(next.tracks);
+        pimpl->restoreTracks(std::move(next.tracks));
         ++pimpl->revision;
-        pimpl->projectDuration = next.duration;
         count = pimpl->tracks.size();
     }
+    emit tracksRestored();
     for (int i = 0; i < count; ++i) emit trackWaveformChanged(i);
     return true;
 }
@@ -1210,13 +1297,13 @@ bool AudacityIntegration::redo()
 bool AudacityIntegration::canUndo() const
 {
     QMutexLocker locker(&pimpl->mutex);
-    return !pimpl->undoStack.isEmpty();
+    return !pimpl->recording && !pimpl->undoStack.isEmpty();
 }
 
 bool AudacityIntegration::canRedo() const
 {
     QMutexLocker locker(&pimpl->mutex);
-    return !pimpl->redoStack.isEmpty();
+    return !pimpl->recording && !pimpl->redoStack.isEmpty();
 }
 
 QStringList AudacityIntegration::availableEffects() const
@@ -1236,6 +1323,11 @@ bool AudacityIntegration::applyEffect(int trackIndex, const QString& effectName,
     }
     {
         QMutexLocker locker(&pimpl->mutex);
+        if (pimpl->recording) {
+            locker.unlock();
+            emit errorOccurred(tr("Stop or pause recording before editing tracks."));
+            return false;
+        }
         if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
             return false;
         auto& s = pimpl->tracks[trackIndex].samples;
@@ -1257,6 +1349,11 @@ bool AudacityIntegration::applyEffectToSelection(const QString& effectName, cons
     int trackIdx = -1;
     {
         QMutexLocker locker(&pimpl->mutex);
+        if (pimpl->recording) {
+            locker.unlock();
+            emit errorOccurred(tr("Stop or pause recording before editing tracks."));
+            return false;
+        }
         if (pimpl->selectedTrack < 0 || pimpl->selectedTrack >= pimpl->tracks.size())
             return false;
         trackIdx = pimpl->selectedTrack;
@@ -1373,9 +1470,13 @@ void AudacityIntegration::setupMixcastRecording()
                 break;
             }
         }
-        if (anyAudio || !pimpl->projectPath.isEmpty())
+        if (anyAudio || !pimpl->projectPath.isEmpty() || pimpl->recording)
             return;
 
+        pimpl->undoStack.clear();
+        pimpl->redoStack.clear();
+        pimpl->selectedTrack = 0;
+        pimpl->selectionStartNorm = pimpl->selectionEndNorm = 0.0;
         const bool wasClean = pimpl->revision == pimpl->savedRevision;
         pimpl->tracks.clear();
         ++pimpl->revision;

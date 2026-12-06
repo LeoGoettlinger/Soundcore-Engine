@@ -81,6 +81,7 @@ public:
     void deleteSelection();
     void splitClip(int trackIndex, double position);
     void joinClips(int trackIndex);
+    void setSelectedTrack(int trackIndex);
     void setSelection(double start, double end);
     void setSelection(int trackIndex, double start, double end);
     bool undo();
@@ -115,6 +116,7 @@ signals:
     void positionChanged(double position);
     void trackAdded(int index);
     void trackRemoved(int index);
+    void tracksRestored(); // Undo/redo may restore both structure and controls.
     void trackWaveformChanged(int index);
     void trackArmedChanged(int track, bool armed);
     void trackMuteChanged(int track, bool muted);

@@ -50,7 +50,8 @@ private:
     double m_offset = 0.0;
     bool m_draggingPlayhead = false;
     bool m_draggingSelection = false;
-    int m_dragHandle = 0; // 0=none, 1=start, 2=end
+    int m_dragHandle = 0; // 0=none, 1=start, 2=end, 3=move, 4=new selection
+    double m_selectionAnchor = 0.0;
 
     QColor m_waveformColor = QColor(0x00, 0xaa, 0xff);
     QColor m_waveformColorAlt = QColor(0xff, 0x66, 0x00);
