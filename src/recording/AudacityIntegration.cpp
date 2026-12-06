@@ -702,75 +702,62 @@ int AudacityIntegration::trackInputChannel(int trackIndex) const
 
 bool AudacityIntegration::startRecording()
 {
+    bool autoArmed = false;
+    bool noTracks = false;
+    bool alreadyPlaying = false;
     {
         QMutexLocker locker(&pimpl->mutex);
         if (pimpl->recording)
             return false;
-
         bool anyArmed = false;
-        for (const auto& track : pimpl->tracks) {
-            if (track.armed) {
-                anyArmed = true;
-                break;
-            }
-        }
-        if (!anyArmed) {
-            if (!pimpl->tracks.isEmpty()) {
+        for (const auto& track : pimpl->tracks)
+            anyArmed |= track.armed;
+        noTracks = pimpl->tracks.isEmpty();
+        if (!noTracks) {
+            pimpl->pushUndo();
+            if (!anyArmed) {
                 pimpl->tracks[0].armed = true;
-            } else {
-                emit errorOccurred(tr("No tracks available for recording"));
-                return false;
+                autoArmed = true;
             }
+            alreadyPlaying = pimpl->playing;
+            ++pimpl->transportVersion;
+            pimpl->recording = true;
+            pimpl->playing = true;
         }
-        pimpl->pushUndo();
-        ++pimpl->transportVersion;
-        pimpl->recording = true;
-        pimpl->playing = true;
     }
-
+    if (noTracks) {
+        emit errorOccurred(tr("No tracks available for recording"));
+        return false;
+    }
+    if (autoArmed) emit trackArmedChanged(0, true);
     emit recordingStarted();
-    emit playbackStarted();
+    if (!alreadyPlaying) emit playbackStarted();
     qInfo() << "Recording started";
     return true;
 }
 
 void AudacityIntegration::stopRecording()
 {
-    bool wasRecording = false;
-    QVector<int> armedIndices;
+    int trackCount = 0;
     {
         QMutexLocker locker(&pimpl->mutex);
         if (!pimpl->recording)
             return;
-        wasRecording = true;
         ++pimpl->transportVersion;
         pimpl->recording = false;
         pimpl->playing = false;
-        for (int i = 0; i < pimpl->tracks.size(); ++i) {
-            if (pimpl->tracks[i].armed) armedIndices.append(i);
-        }
+        trackCount = pimpl->tracks.size();
         pimpl->recomputeDuration();
     }
-    if (wasRecording) {
-        for (int idx : armedIndices) emit trackWaveformChanged(idx);
-        emit recordingStopped();
-        emit playbackStopped();
-    }
+    // Tracks may have been disarmed during capture; refresh them all.
+    for (int i = 0; i < trackCount; ++i) emit trackWaveformChanged(i);
+    emit recordingStopped();
+    emit playbackStopped();
 }
 
 void AudacityIntegration::pauseRecording()
 {
-    bool changed = false;
-    {
-        QMutexLocker locker(&pimpl->mutex);
-        if (pimpl->recording) {
-            ++pimpl->transportVersion;
-            pimpl->recording = false;
-            pimpl->playing = false;
-            changed = true;
-        }
-    }
-    if (changed) emit recordingPaused();
+    if (isRecording()) pause();
 }
 
 bool AudacityIntegration::isRecording() const
@@ -803,49 +790,68 @@ bool AudacityIntegration::isTrackArmed(int trackIndex) const
 void AudacityIntegration::play()
 {
     bool started = false;
+    bool empty = false;
     {
         QMutexLocker locker(&pimpl->mutex);
         if (!pimpl->playing) {
-            size_t maxFrames = static_cast<size_t>(pimpl->projectDuration * pimpl->sampleRate);
-            if (pimpl->playheadFrame >= maxFrames) {
-                pimpl->playheadFrame = 0;
+            size_t maxFrames = 0;
+            for (const auto& track : pimpl->tracks)
+                maxFrames = std::max(maxFrames, track.samples.size() / 2);
+            if (maxFrames == 0) {
+                empty = true;
+            } else {
+                if (pimpl->playheadFrame >= maxFrames) pimpl->playheadFrame = 0;
+                ++pimpl->transportVersion;
+                pimpl->playing = true;
+                started = true;
             }
-            ++pimpl->transportVersion;
-            pimpl->playing = true;
-            started = true;
         }
     }
+    if (empty) emit errorOccurred(tr("Nothing to play (all tracks are empty)."));
     if (started) emit playbackStarted();
 }
 
 void AudacityIntegration::pause()
 {
-    bool stopped = false;
+    bool wasPlaying = false;
+    bool wasRecording = false;
+    int trackCount = 0;
     {
         QMutexLocker locker(&pimpl->mutex);
-        if (pimpl->playing) {
+        wasPlaying = pimpl->playing;
+        wasRecording = pimpl->recording;
+        if (wasPlaying || wasRecording) {
             ++pimpl->transportVersion;
             pimpl->playing = false;
-            stopped = true;
+            pimpl->recording = false;
+            if (wasRecording) {
+                pimpl->recomputeDuration();
+                trackCount = pimpl->tracks.size();
+            }
         }
     }
-    if (stopped) emit playbackStopped();
+    for (int i = 0; i < trackCount; ++i) emit trackWaveformChanged(i);
+    if (wasRecording) emit recordingPaused();
+    if (wasPlaying) emit playbackStopped();
 }
 
 void AudacityIntegration::stop()
 {
     bool wasActive = false;
     bool wasRec = false;
+    int trackCount = 0;
     {
         QMutexLocker locker(&pimpl->mutex);
         wasActive = pimpl->playing || pimpl->recording;
         wasRec = pimpl->recording;
+        if (wasRec) trackCount = pimpl->tracks.size();
         ++pimpl->transportVersion;
         pimpl->playing = false;
         pimpl->recording = false;
         pimpl->playheadFrame = 0;
         pimpl->recomputeDuration();
     }
+    for (int i = 0; i < trackCount; ++i) emit trackWaveformChanged(i);
     if (wasRec) emit recordingStopped();
     if (wasActive) emit playbackStopped();
     emit positionChanged(0.0);
@@ -1473,10 +1479,8 @@ void AudacityIntegration::processAudio(const float* input, int inChannels, float
     // 2. Playback non-muted tracks (and live monitoring for armed tracks)
     if (output && outChannels > 0) {
         bool anySolo = false;
-        size_t maxFrames = 0;
         for (const auto& t : pimpl->tracks) {
             if (t.solo) anySolo = true;
-            maxFrames = std::max(maxFrames, t.samples.size() / 2);
         }
 
         double sumL = 0.0, sumR = 0.0;
@@ -1524,17 +1528,31 @@ void AudacityIntegration::processAudio(const float* input, int inChannels, float
         pimpl->masterL.store(static_cast<float>(std::sqrt(sumL / frames)), std::memory_order_relaxed);
         pimpl->masterR.store(static_cast<float>(std::sqrt(sumR / frames)), std::memory_order_relaxed);
 
-        if (!pimpl->recording && maxFrames > 0 && pimpl->playheadFrame + static_cast<size_t>(frames) >= maxFrames) {
-            pimpl->playheadFrame = maxFrames;
-            pimpl->playing = false;
-        } else {
-            pimpl->playheadFrame += static_cast<size_t>(frames);
-        }
-    } else {
-        pimpl->playheadFrame += static_cast<size_t>(frames);
     }
 
     if (pimpl->recording) {
+        pimpl->playheadFrame += static_cast<size_t>(frames);
         pimpl->recomputeDuration();
+    } else {
+        size_t maxFrames = 0;
+        for (const auto& t : pimpl->tracks)
+            maxFrames = std::max(maxFrames, t.samples.size() / 2);
+        if (pimpl->playheadFrame >= maxFrames ||
+            static_cast<size_t>(frames) >= maxFrames - pimpl->playheadFrame) {
+            pimpl->playheadFrame = maxFrames;
+            pimpl->playing = false;
+            const quint64 version = ++pimpl->transportVersion;
+            locker.unlock();
+            QMetaObject::invokeMethod(this, [this, version]() {
+                {
+                    QMutexLocker guard(&pimpl->mutex);
+                    if (version != pimpl->transportVersion) return;
+                }
+                emit positionChanged(position());
+                emit playbackStopped();
+            }, Qt::QueuedConnection);
+        } else {
+            pimpl->playheadFrame += static_cast<size_t>(frames);
+        }
     }
 }

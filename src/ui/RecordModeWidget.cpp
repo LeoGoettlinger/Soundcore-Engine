@@ -64,17 +64,46 @@ RecordModeWidget::RecordModeWidget(AudacityIntegration* audacity, QWidget* paren
                 m_trackMeters[track]->setValue(qBound(0, static_cast<int>(level * 100.0f), 100));
             }
         });
+        connect(m_audacity, &AudacityIntegration::playbackStarted, this, [this]() {
+            m_playing = true;
+            if (m_playButton) m_playButton->setIcon(style()->standardIcon(QStyle::SP_MediaPause));
+            m_meterTimer->start();
+        });
         connect(m_audacity, &AudacityIntegration::playbackStopped, this, [this]() {
             m_playing = false;
             if (m_playButton) m_playButton->setIcon(style()->standardIcon(QStyle::SP_MediaPlay));
+            m_meterTimer->stop();
+            for (auto* meter : m_trackMeters) meter->setValue(0);
+            if (m_masterMeterL) m_masterMeterL->setValue(0);
+            if (m_masterMeterR) m_masterMeterR->setValue(0);
         });
-        connect(m_audacity, &AudacityIntegration::recordingStopped, this, [this]() {
+        connect(m_audacity, &AudacityIntegration::trackArmedChanged, this, [this](int track, bool armed) {
+            if (track >= 0 && track < m_trackArms.size()) {
+                const QSignalBlocker blocker(m_trackArms[track]);
+                m_trackArms[track]->setChecked(armed);
+            }
+            if (m_trackHeader) m_trackHeader->setTrackArmed(track, armed);
+            if (track >= 0 && track < m_trackModel->rowCount())
+                m_trackModel->item(track, 2)->setText(armed ? tr("Armed") : tr("Ready"));
+        });
+        connect(m_audacity, &AudacityIntegration::recordingStarted, this, [this]() {
+            m_recording = true;
+            if (m_recordButton) {
+                m_recordButton->setChecked(true);
+                m_recordButton->setText(tr("■ STOP REC"));
+            }
+            emit recordingStarted();
+        });
+        auto recordingEnded = [this]() {
             m_recording = false;
             if (m_recordButton) {
                 m_recordButton->setChecked(false);
                 m_recordButton->setText(tr("● REC"));
             }
-        });
+            emit recordingStopped();
+        };
+        connect(m_audacity, &AudacityIntegration::recordingStopped, this, recordingEnded);
+        connect(m_audacity, &AudacityIntegration::recordingPaused, this, recordingEnded);
         connect(m_audacity, &AudacityIntegration::errorOccurred, this, [this](const QString& msg) {
             emit statusMessage(msg);
         });
@@ -566,9 +595,7 @@ void RecordModeWidget::exportAudioDialog()
 void RecordModeWidget::togglePlay() { onPlayClicked(); }
 void RecordModeWidget::pausePlayback()
 {
-    m_playing = false;
     if (m_audacity) m_audacity->pause();
-    if (m_playButton) m_playButton->setIcon(style()->standardIcon(QStyle::SP_MediaPlay));
 }
 void RecordModeWidget::stopTransport() { onStopClicked(); }
 void RecordModeWidget::toggleRecord()
@@ -579,56 +606,22 @@ void RecordModeWidget::toggleRecord()
 
 void RecordModeWidget::onRecordClicked()
 {
-    if (!m_recording) {
-        bool anyArmed = false;
-        for (auto* btn : m_trackArms) {
-            if (btn->isChecked()) { anyArmed = true; break; }
-        }
-        if (!anyArmed && !m_trackArms.isEmpty()) {
-            m_trackArms[0]->setChecked(true);
-        }
-        if (!m_audacity || !m_audacity->startRecording()) {
-            if (m_recordButton) m_recordButton->setChecked(false);
-            return;
-        }
-        m_recording = true;
-        m_playing = true;
-        m_meterTimer->start();
-        emit recordingStarted();
-
-        if (m_recordButton) {
-            m_recordButton->setChecked(true);
-            m_recordButton->setText(tr("■ STOP REC"));
-        }
-    } else {
-        if (m_audacity) m_audacity->stopRecording();
-        m_recording = false;
-        m_playing = false;
-        m_meterTimer->stop();
-        refreshSelectedTrackWaveform();
-        emit recordingStopped();
-
-        if (m_recordButton) {
-            m_recordButton->setChecked(false);
-            m_recordButton->setText(tr("● REC"));
-        }
+    if (!m_audacity) {
+        if (m_recordButton) m_recordButton->setChecked(false);
+        return;
+    }
+    if (m_audacity->isRecording()) {
+        m_audacity->stopRecording();
+    } else if (!m_audacity->startRecording()) {
+        if (m_recordButton) m_recordButton->setChecked(false);
     }
 }
 
 void RecordModeWidget::onPlayClicked()
 {
-    m_playing = !m_playing;
-    if (m_audacity) {
-        if (m_playing) {
-            m_audacity->play();
-            m_meterTimer->start();
-        } else {
-            m_audacity->pause();
-        }
-    }
-    if (m_playButton) {
-        m_playButton->setIcon(style()->standardIcon(m_playing ? QStyle::SP_MediaPause : QStyle::SP_MediaPlay));
-    }
+    if (!m_audacity) return;
+    if (m_audacity->isPlaying()) m_audacity->pause();
+    else m_audacity->play();
 }
 
 void RecordModeWidget::onStopClicked()

@@ -86,6 +86,7 @@ private slots:
     void testUnsavedProjectProtection();
     void testRecordingExportSampleRate();
     void testRecordingInputSafety();
+    void testRecordingTransportTransitions();
     void testRecordingModeAndProjectUi();
     void testStreamingPkceAndParsing();
     void testOAuthCallbackValidation();
@@ -603,6 +604,90 @@ void SoundcoreTests::testRecordingInputSafety()
     QCOMPARE(rec.getWaveformData(0, 0, 200), original);
     QVERIFY(errors.at(2).at(0).toString().contains("does not match"));
     QCOMPARE(stopped.size(), 4); // one normal stop and three rejected callbacks
+    rec.shutdown();
+}
+
+void SoundcoreTests::testRecordingTransportTransitions()
+{
+    AudacityIntegration rec;
+    QVERIFY(rec.initialize());
+    QVERIFY(rec.createProject(48000, 2));
+    RecordModeWidget widget(&rec);
+    QSignalSpy errors(&rec, &AudacityIntegration::errorOccurred);
+    QSignalSpy paused(&rec, &AudacityIntegration::recordingPaused);
+    QSignalSpy playbackStopped(&rec, &AudacityIntegration::playbackStopped);
+    QSignalSpy waveform(&rec, &AudacityIntegration::trackWaveformChanged);
+    QSignalSpy positions(&rec, &AudacityIntegration::positionChanged);
+
+    // Playing an empty project must not leave the controls in a playing state.
+    widget.togglePlay();
+    QVERIFY(!rec.isPlaying());
+    QCOMPARE(errors.size(), 1);
+
+    rec.setTrackArmed(0, false);
+    QSignalSpy armed(&rec, &AudacityIntegration::trackArmedChanged);
+    widget.toggleRecord();
+    QVERIFY(rec.isRecording());
+    QVERIFY(rec.isPlaying());
+    QVERIFY(rec.isTrackArmed(0));
+    QCOMPARE(armed.size(), 1);
+    auto input = makeSineStereo(48000, 0.02, 330.0);
+    std::vector<float> output(input.size());
+    const int frames = static_cast<int>(input.size() / 2);
+    rec.processAudio(input.data(), 2, output.data(), 2, frames, 48000);
+    const auto captured = rec.getWaveformData(0, 0, 128);
+    QVERIFY(!captured.isEmpty());
+
+    // Play/Pause during recording must stop capture too, preserving position.
+    widget.togglePlay();
+    QVERIFY(!rec.isPlaying());
+    QVERIFY(!rec.isRecording());
+    QCOMPARE(paused.size(), 1);
+    QCOMPARE(playbackStopped.size(), 1);
+    QVERIFY(!waveform.isEmpty());
+    const double pausedPosition = rec.position();
+    rec.processAudio(input.data(), 2, output.data(), 2, frames, 48000);
+    QCOMPARE(rec.position(), pausedPosition);
+    QCOMPARE(rec.getWaveformData(0, 0, 128), captured);
+
+    // Recording resumes at the paused position; Stop refreshes the waveform.
+    widget.toggleRecord();
+    QVERIFY(rec.isRecording());
+    rec.processAudio(input.data(), 2, output.data(), 2, frames, 48000);
+    rec.setTrackArmed(0, false); // Even disarmed tracks need a final refresh.
+    waveform.clear();
+    widget.stopTransport();
+    QVERIFY(!rec.isRecording());
+    QVERIFY(!rec.isPlaying());
+    QVERIFY(!waveform.isEmpty());
+    QCOMPARE(rec.position(), 0.0);
+    QVERIFY(rec.duration() >= 0.04);
+
+    // EOF reports its final position and stops the UI, including with no output.
+    playbackStopped.clear();
+    positions.clear();
+    widget.togglePlay();
+    QVERIFY(rec.isPlaying());
+    rec.processAudio(nullptr, 0, nullptr, 0, frames * 3, 48000);
+    QVERIFY(!rec.isPlaying());
+    QTRY_COMPARE(playbackStopped.size(), 1);
+    QVERIFY(!positions.isEmpty());
+    QCOMPARE(positions.last().at(0).toDouble(), 1.0);
+    widget.togglePlay();
+    QVERIFY(rec.isPlaying());
+    rec.stop();
+
+    // A queued EOF notification from a previous run must not stop a restart.
+    playbackStopped.clear();
+    rec.play();
+    rec.processAudio(nullptr, 0, nullptr, 0, frames * 3, 48000);
+    QVERIFY(!rec.isPlaying());
+    rec.play();
+    QVERIFY(rec.isPlaying());
+    QCoreApplication::processEvents();
+    QCOMPARE(playbackStopped.size(), 0);
+    QVERIFY(rec.isPlaying());
+    rec.stop();
     rec.shutdown();
 }
 
