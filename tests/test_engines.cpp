@@ -6,6 +6,7 @@
 #include <QSqlQuery>
 #include <QTableView>
 #include <QMessageBox>
+#include <QAbstractButton>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -342,7 +343,7 @@ void SoundcoreTests::testUnsavedProjectProtection()
             auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
             if (box) {
                 promptSeen = true;
-                box->done(choice);
+                if (auto* button = box->button(choice)) button->click();
             }
         });
     };
