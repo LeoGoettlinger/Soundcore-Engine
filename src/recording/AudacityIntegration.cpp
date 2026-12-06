@@ -1212,13 +1212,13 @@ void AudacityIntegration::deleteSelection()
         if (pimpl->selectedTrack < 0 || pimpl->selectedTrack >= pimpl->tracks.size())
             return;
         trackIdx = pimpl->selectedTrack;
-        auto& s = pimpl->tracks[trackIdx].samples;
-        size_t totalFrames = s.size() / 2;
+        size_t totalFrames = pimpl->tracks.at(trackIdx).samples.size() / 2;
         if (totalFrames == 0) return;
         size_t fStart = static_cast<size_t>(pimpl->selectionStartNorm * totalFrames);
         size_t fEnd = static_cast<size_t>(pimpl->selectionEndNorm * totalFrames);
         if (fEnd <= fStart) return;
         pimpl->pushUndo();
+        auto& s = pimpl->tracks[trackIdx].samples; // detach after snapshot
         s.erase(s.begin() + fStart * 2, s.begin() + fEnd * 2);
         pimpl->recomputeDuration();
     }
@@ -1330,10 +1330,10 @@ bool AudacityIntegration::applyEffect(int trackIndex, const QString& effectName,
         }
         if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
             return false;
-        auto& s = pimpl->tracks[trackIndex].samples;
-        if (s.empty())
+        if (pimpl->tracks.at(trackIndex).samples.empty())
             return false;
         pimpl->pushUndo();
+        auto& s = pimpl->tracks[trackIndex].samples; // detach after snapshot
         applySimpleEffectToRange(s, 0, s.size() / 2, pimpl->sampleRate, effectName, parameters);
     }
     emit trackWaveformChanged(trackIndex);
@@ -1357,8 +1357,7 @@ bool AudacityIntegration::applyEffectToSelection(const QString& effectName, cons
         if (pimpl->selectedTrack < 0 || pimpl->selectedTrack >= pimpl->tracks.size())
             return false;
         trackIdx = pimpl->selectedTrack;
-        auto& s = pimpl->tracks[trackIdx].samples;
-        size_t totalFrames = s.size() / 2;
+        size_t totalFrames = pimpl->tracks.at(trackIdx).samples.size() / 2;
         if (totalFrames == 0) return false;
         size_t fStart = static_cast<size_t>(pimpl->selectionStartNorm * totalFrames);
         size_t fEnd = static_cast<size_t>(pimpl->selectionEndNorm * totalFrames);
@@ -1367,6 +1366,7 @@ bool AudacityIntegration::applyEffectToSelection(const QString& effectName, cons
             fEnd = totalFrames;
         }
         pimpl->pushUndo();
+        auto& s = pimpl->tracks[trackIdx].samples; // detach after snapshot
         applySimpleEffectToRange(s, fStart, fEnd, pimpl->sampleRate, effectName, parameters);
     }
     if (trackIdx >= 0) emit trackWaveformChanged(trackIdx);

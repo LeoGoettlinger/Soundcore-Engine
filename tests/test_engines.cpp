@@ -747,6 +747,18 @@ void SoundcoreTests::testRecordingEditingAndHistory()
     QCOMPARE(rec.getWaveformData(1, 0, 10000), cutTrack);
     QCOMPARE(rec.trackName(1), QString("Edited later"));
 
+    // Both whole-track and selected-range effects need independent snapshots.
+    QVERIFY(rec.applyEffect(1, "Amplify", {{"gain", 0.5}}));
+    QVERIFY(rec.getWaveformData(1, 0, 10000) != cutTrack);
+    QVERIFY(rec.undo());
+    QCOMPARE(rec.getWaveformData(1, 0, 10000), cutTrack);
+    QVERIFY(rec.redo());
+    QVERIFY(rec.undo());
+    QVERIFY(rec.applyEffectToSelection("Amplify", {{"gain", 0.5}}));
+    QVERIFY(rec.getWaveformData(1, 0, 10000) != cutTrack);
+    QVERIFY(rec.undo());
+    QCOMPARE(rec.getWaveformData(1, 0, 10000), cutTrack);
+
     // Structure restoration refreshes the table and preserves properties by
     // identity, not by a shifted track index.
     QVERIFY(rec.removeTrack(0));
