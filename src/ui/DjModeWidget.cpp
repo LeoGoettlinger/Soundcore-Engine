@@ -43,6 +43,9 @@ DjModeWidget::DjModeWidget(MixxxIntegration* mixxx, QWidget* parent)
         connect(m_mixxx, &MixxxIntegration::errorOccurred, this, [this](const QString& msg) {
             emit statusMessage(msg);
         });
+        connect(m_mixxx, &MixxxIntegration::recordingStopped, this, [this]() {
+            if (m_recordButton) m_recordButton->setChecked(false);
+        });
     }
 }
 

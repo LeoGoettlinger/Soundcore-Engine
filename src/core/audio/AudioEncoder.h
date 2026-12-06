@@ -12,7 +12,8 @@ public:
 
     bool open(const QString& filePath, const QString& format, int sampleRate = 48000, int channels = 2, int bitDepth = 16);
     bool writeFrames(const float* interleavedSamples, int frameCount);
-    void close();
+    // Finalize the encoder and container; false means the output may be incomplete.
+    bool close();
 
     bool isOpen() const { return m_isOpen; }
     QString lastError() const { return m_lastError; }
@@ -30,5 +31,6 @@ private:
     struct Impl;
     std::unique_ptr<Impl> pimpl;
     bool m_isOpen = false;
+    bool m_failed = false;
     QString m_lastError;
 };

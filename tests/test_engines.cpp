@@ -77,6 +77,7 @@ class SoundcoreTests : public QObject
 
 private slots:
     void testAudioEncodeDecodeRoundTrip();
+    void testAudioEncoderFinalization();
     void testMixxxDjEngine();
     void testAudacityRecordingAndSqliteRoundTrip();
     void testProjectSafety();
@@ -176,6 +177,88 @@ void SoundcoreTests::testAudioEncodeDecodeRoundTrip()
     float maxPeak = 0.0f;
     for (float p : peaks) maxPeak = std::max(maxPeak, std::abs(p));
     QVERIFY(maxPeak > 0.4f);
+}
+
+void SoundcoreTests::testAudioEncoderFinalization()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const auto input = makeSineStereo(48000, 0.0521, 440.0);
+    const QString path = dir.filePath("partial.wav");
+    AudioEncoder encoder;
+    QVERIFY2(encoder.open(path, "WAV", 48000, 2, 16), qPrintable(encoder.lastError()));
+    QVERIFY(encoder.writeFrames(input.data(), 17));
+    QVERIFY(encoder.writeFrames(input.data() + 34, static_cast<int>(input.size() / 2) - 17));
+    QVERIFY2(encoder.close(), qPrintable(encoder.lastError()));
+    auto decoded = AudioDecoder::decodeFile(path, 48000, 2);
+    QVERIFY2(decoded.valid, qPrintable(decoded.error));
+    QCOMPARE(decoded.samples.size(), input.size());
+    QVERIFY(std::abs(decoded.samples.back() - input.back()) < 0.0002f);
+
+    const QString flac = dir.filePath("partial.flac");
+    QString error;
+    QVERIFY2(AudioEncoder::encodeBuffer(flac, "FLAC", input, 48000, 2, 16, &error), qPrintable(error));
+    auto decodedFlac = AudioDecoder::decodeFile(flac, 48000, 2);
+    QVERIFY2(decodedFlac.valid, qPrintable(decodedFlac.error));
+    QCOMPARE(decodedFlac.samples.size(), input.size());
+    QVERIFY(std::abs(decodedFlac.samples.back() - input.back()) < 0.0002f);
+
+    const QString unknown = dir.filePath("existing.unknown");
+    QFile file(unknown);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write("original"), qint64(8));
+    file.close();
+    QVERIFY(!AudioEncoder::encodeBuffer(unknown, "unknown", input, 48000, 2, 16, &error));
+    QVERIFY(!error.isEmpty());
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), QByteArray("original"));
+    file.close();
+    auto malformed = input;
+    malformed.pop_back();
+    QVERIFY(!AudioEncoder::encodeBuffer(unknown, "WAV", malformed, 48000, 2, 16, &error));
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), QByteArray("original"));
+    file.close();
+
+    MixxxIntegration rateDj;
+    QVERIFY(rateDj.initialize());
+    QSignalSpy rateErrors(&rateDj, &MixxxIntegration::errorOccurred);
+    QSignalSpy rateStopped(&rateDj, &MixxxIntegration::recordingStopped);
+    QVERIFY(rateDj.startRecording(dir.filePath("rate-change.wav")));
+    std::vector<float> rateOut(1024 * 2, 0.0f);
+    rateDj.renderFrames(rateOut.data(), 1024, 2, 44100);
+    QVERIFY(!rateDj.isRecording());
+    QTRY_COMPARE(rateErrors.size(), 1);
+    QTRY_COMPARE(rateStopped.size(), 1);
+    QVERIFY(rateErrors.at(0).at(0).toString().contains("sample rate"));
+    rateDj.shutdown();
+
+#ifdef Q_OS_LINUX
+    // /dev/full accepts an open but reports ENOSPC, including errors that
+    // occur only when buffered output is flushed during finalization.
+    if (QFileInfo::exists("/dev/full")) {
+        const std::vector<float> shortInput(20, 0.1f);
+        QVERIFY(!AudioEncoder::encodeBuffer("/dev/full", "WAV", shortInput, 48000, 2, 16, &error));
+        QVERIFY(!error.isEmpty());
+
+        MixxxIntegration dj;
+        QVERIFY(dj.initialize());
+        QSignalSpy errors(&dj, &MixxxIntegration::errorOccurred);
+        QSignalSpy stopped(&dj, &MixxxIntegration::recordingStopped);
+        if (dj.startRecording("/dev/full")) {
+            std::vector<float> out(4096 * 2, 0);
+            for (int i = 0; i < 10 && dj.isRecording(); ++i)
+                dj.renderFrames(out.data(), 4096, 2, 48000);
+            if (dj.isRecording()) dj.stopRecording();
+            QTRY_VERIFY(errors.size() >= 1);
+            QTRY_COMPARE(stopped.size(), 1);
+            QVERIFY(!dj.isRecording());
+        } else {
+            QCOMPARE(errors.size(), 1);
+        }
+        dj.shutdown();
+    }
+#endif
 }
 
 void SoundcoreTests::testMixxxDjEngine()

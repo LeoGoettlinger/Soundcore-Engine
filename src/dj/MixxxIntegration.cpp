@@ -266,6 +266,8 @@ struct MixxxIntegration::Impl {
     std::atomic<float> levelR{0.0f};
 
     bool recording = false;
+    quint64 recordingGeneration = 0;
+    double recordingSampleRate = 0.0;
     QString recordingPath;
     AudioEncoder encoder;
     QMutex recordMutex;
@@ -918,22 +920,29 @@ void MixxxIntegration::setEffectParameter(int deck, int effectSlot, const QStrin
 
 bool MixxxIntegration::startRecording(const QString& filePath)
 {
-    QMutexLocker recLock(&pimpl->recordMutex);
-    if (pimpl->recording)
-        return false;
-
-    QString format = QFileInfo(filePath).suffix().toUpper();
-    if (format.isEmpty()) format = "WAV";
-    double sr = AudioEngine::instance().sampleRate();
-    if (sr <= 0.0) sr = 48000.0;
-
-    if (!pimpl->encoder.open(filePath, format, static_cast<int>(sr), 2, 16)) {
-        emit errorOccurred(pimpl->encoder.lastError());
+    QString error;
+    bool started = false;
+    {
+        QMutexLocker recLock(&pimpl->recordMutex);
+        if (pimpl->recording) return false;
+        QString format = QFileInfo(filePath).suffix().toUpper();
+        if (format.isEmpty()) format = "WAV";
+        double sr = AudioEngine::instance().sampleRate();
+        if (sr <= 0.0) sr = 48000.0;
+        if (!pimpl->encoder.open(filePath, format, static_cast<int>(sr), 2, 16)) {
+            error = pimpl->encoder.lastError();
+        } else {
+            ++pimpl->recordingGeneration;
+            pimpl->recording = true;
+            pimpl->recordingSampleRate = sr;
+            pimpl->recordingPath = filePath;
+            started = true;
+        }
+    }
+    if (!started) {
+        emit errorOccurred(error.isEmpty() ? tr("Failed to start DJ mix recording") : error);
         return false;
     }
-
-    pimpl->recording = true;
-    pimpl->recordingPath = filePath;
     emit recordingStarted(filePath);
     qInfo() << "DJ Mix recording started:" << filePath;
     return true;
@@ -941,14 +950,19 @@ bool MixxxIntegration::startRecording(const QString& filePath)
 
 void MixxxIntegration::stopRecording()
 {
-    QMutexLocker recLock(&pimpl->recordMutex);
-    if (!pimpl->recording)
-        return;
-
-    pimpl->encoder.close();
-    pimpl->recording = false;
-    qInfo() << "DJ Mix recording stopped:" << pimpl->recordingPath;
-    pimpl->recordingPath.clear();
+    QString error;
+    QString path;
+    {
+        QMutexLocker recLock(&pimpl->recordMutex);
+        if (!pimpl->recording) return;
+        if (!pimpl->encoder.close()) error = pimpl->encoder.lastError();
+        pimpl->recording = false;
+        ++pimpl->recordingGeneration;
+        path = pimpl->recordingPath;
+        pimpl->recordingPath.clear();
+    }
+    if (!error.isEmpty()) emit errorOccurred(tr("DJ mix recording failed: %1").arg(error));
+    else qInfo() << "DJ Mix recording stopped:" << path;
     emit recordingStopped();
 }
 
@@ -1142,9 +1156,34 @@ void MixxxIntegration::renderFrames(float* output, int frames, int outChannels, 
         pimpl->levelR.store(static_cast<float>(std::sqrt(sumR / frames)), std::memory_order_relaxed);
     }
 
-    // Write master recording if active
-    QMutexLocker recLock(&pimpl->recordMutex);
-    if (pimpl->recording && pimpl->encoder.isOpen()) {
-        pimpl->encoder.writeFrames(mixBuf.data(), frames);
+    // Write master recording if active. Notify on the owning thread, never
+    // invoke UI slots from the PortAudio callback or while holding the mutex.
+    QString recordError;
+    quint64 failureGeneration = 0;
+    {
+        QMutexLocker recLock(&pimpl->recordMutex);
+        if (pimpl->recording && pimpl->encoder.isOpen()) {
+            if (!std::isfinite(sampleRate) || std::abs(sampleRate - pimpl->recordingSampleRate) > 0.5)
+                recordError = tr("Audio device sample rate changed during recording.");
+            else if (!pimpl->encoder.writeFrames(mixBuf.data(), frames))
+                recordError = pimpl->encoder.lastError();
+            if (!recordError.isEmpty()) {
+                pimpl->encoder.close();
+                pimpl->recording = false;
+                pimpl->recordingPath.clear();
+                failureGeneration = ++pimpl->recordingGeneration;
+            }
+        }
+    }
+    if (!recordError.isEmpty()) {
+        QMetaObject::invokeMethod(this, [this, recordError, failureGeneration]() {
+            bool current = false;
+            {
+                QMutexLocker recLock(&pimpl->recordMutex);
+                current = pimpl->recordingGeneration == failureGeneration;
+            }
+            if (current) emit recordingStopped();
+            emit errorOccurred(tr("DJ mix recording failed: %1").arg(recordError));
+        }, Qt::QueuedConnection);
     }
 }

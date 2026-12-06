@@ -56,13 +56,17 @@ static const AVCodec* pickCodecForFormat(const QString& fmtUpper, int bitDepth, 
     }
     if (fmtUpper == "AIFF") {
         muxName = "aiff";
-        return avcodec_find_encoder(bitDepth == 24 ? AV_CODEC_ID_PCM_S24BE : AV_CODEC_ID_PCM_S16BE);
+        if (bitDepth == 24) return avcodec_find_encoder(AV_CODEC_ID_PCM_S24BE);
+        if (bitDepth == 16) return avcodec_find_encoder(AV_CODEC_ID_PCM_S16BE);
+        return nullptr;
     }
-    // Default WAV
-    muxName = "wav";
-    if (bitDepth == 32) return avcodec_find_encoder(AV_CODEC_ID_PCM_F32LE);
-    if (bitDepth == 24) return avcodec_find_encoder(AV_CODEC_ID_PCM_S24LE);
-    return avcodec_find_encoder(AV_CODEC_ID_PCM_S16LE);
+    if (fmtUpper == "WAV") {
+        muxName = "wav";
+        if (bitDepth == 32) return avcodec_find_encoder(AV_CODEC_ID_PCM_F32LE);
+        if (bitDepth == 24) return avcodec_find_encoder(AV_CODEC_ID_PCM_S24LE);
+        if (bitDepth == 16) return avcodec_find_encoder(AV_CODEC_ID_PCM_S16LE);
+    }
+    return nullptr;
 }
 
 static AVSampleFormat pickSampleFormat(const AVCodec* codec)
@@ -101,7 +105,13 @@ AudioEncoder::~AudioEncoder()
 
 bool AudioEncoder::open(const QString& filePath, const QString& format, int sampleRate, int channels, int bitDepth)
 {
-    close();
+    if (m_isOpen && !close()) return false;
+    m_lastError.clear();
+    m_failed = false;
+    if (sampleRate <= 0 || channels <= 0 || filePath.isEmpty()) {
+        m_lastError = "Invalid output path, sample rate, or channel count";
+        return false;
+    }
 
     QString fmtUpper = format.trimmed().toUpper();
     if (fmtUpper.isEmpty()) {
@@ -207,6 +217,11 @@ bool AudioEncoder::open(const QString& filePath, const QString& format, int samp
 
     pimpl->frame = av_frame_alloc();
     pimpl->pkt = av_packet_alloc();
+    if (!pimpl->frame || !pimpl->pkt) {
+        m_lastError = "Failed to allocate encoder frame or packet";
+        close();
+        return false;
+    }
     pimpl->frame->format = pimpl->codecCtx->sample_fmt;
     pimpl->frame->sample_rate = pimpl->sampleRate;
 #if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 28, 100)
@@ -256,78 +271,102 @@ static bool encodeAndWriteFrame(AVFormatContext* fmtCtx, AVCodecContext* codecCt
 
 bool AudioEncoder::writeFrames(const float* interleavedSamples, int frameCount)
 {
-    if (!m_isOpen || !interleavedSamples || frameCount <= 0)
+    if (!m_isOpen || m_failed || !interleavedSamples || frameCount <= 0) {
+        if (!m_failed) m_lastError = "Invalid encoder state or input frames";
+        if (m_isOpen) m_failed = true;
         return false;
+    }
 
     const int channels = pimpl->channels;
     pimpl->pendingSamples.insert(pimpl->pendingSamples.end(),
                                  interleavedSamples,
                                  interleavedSamples + static_cast<size_t>(frameCount) * channels);
-
     const int chunkFrames = pimpl->codecCtx->frame_size > 0 ? pimpl->codecCtx->frame_size : 1024;
     const size_t chunkSamples = static_cast<size_t>(chunkFrames) * channels;
-
     size_t offset = 0;
     while (pimpl->pendingSamples.size() - offset >= chunkSamples) {
-        if (av_frame_make_writable(pimpl->frame) < 0)
+        int ret = av_frame_make_writable(pimpl->frame);
+        if (ret < 0) {
+            m_lastError = QString("Failed to prepare encoder frame: %1").arg(avEncErrStr(ret));
+            m_failed = true;
             return false;
-
+        }
         const uint8_t* inPtr[1] = { reinterpret_cast<const uint8_t*>(pimpl->pendingSamples.data() + offset) };
         pimpl->frame->nb_samples = chunkFrames;
-        swr_convert(pimpl->swrCtx, pimpl->frame->data, chunkFrames, inPtr, chunkFrames);
-        pimpl->frame->pts = pimpl->nextPts;
-        pimpl->nextPts += chunkFrames;
-
-        if (!encodeAndWriteFrame(pimpl->fmtCtx, pimpl->codecCtx, pimpl->stream, pimpl->frame, pimpl->pkt, m_lastError))
+        ret = swr_convert(pimpl->swrCtx, pimpl->frame->extended_data, chunkFrames, inPtr, chunkFrames);
+        if (ret != chunkFrames) {
+            m_lastError = ret < 0 ? QString("Audio conversion failed: %1").arg(avEncErrStr(ret))
+                                  : QString("Audio conversion returned an incomplete frame");
+            m_failed = true;
             return false;
-
+        }
+        pimpl->frame->pts = pimpl->nextPts;
+        pimpl->nextPts += ret;
+        if (!encodeAndWriteFrame(pimpl->fmtCtx, pimpl->codecCtx, pimpl->stream, pimpl->frame, pimpl->pkt, m_lastError)) {
+            m_failed = true;
+            return false;
+        }
         offset += chunkSamples;
     }
-
-    if (offset > 0) {
+    if (offset > 0)
         pimpl->pendingSamples.erase(pimpl->pendingSamples.begin(), pimpl->pendingSamples.begin() + offset);
-    }
-
     return true;
 }
 
-void AudioEncoder::close()
+bool AudioEncoder::close()
 {
+    bool ok = !m_failed;
+    auto fail = [this, &ok](const QString& error) {
+        if (ok || m_lastError.isEmpty()) m_lastError = error;
+        ok = false;
+    };
     if (m_isOpen && pimpl->fmtCtx && pimpl->codecCtx) {
-        // Flush any remaining pending samples
-        if (!pimpl->pendingSamples.empty()) {
-            int remFrames = static_cast<int>(pimpl->pendingSamples.size()) / pimpl->channels;
-            if (remFrames > 0 && av_frame_make_writable(pimpl->frame) >= 0) {
+        if (ok && !pimpl->pendingSamples.empty()) {
+            const int remFrames = static_cast<int>(pimpl->pendingSamples.size() / pimpl->channels);
+            int ret = av_frame_make_writable(pimpl->frame);
+            if (ret < 0) {
+                fail(QString("Failed to prepare final encoder frame: %1").arg(avEncErrStr(ret)));
+            } else {
                 const uint8_t* inPtr[1] = { reinterpret_cast<const uint8_t*>(pimpl->pendingSamples.data()) };
                 pimpl->frame->nb_samples = remFrames;
-                swr_convert(pimpl->swrCtx, pimpl->frame->data, remFrames, inPtr, remFrames);
-                pimpl->frame->pts = pimpl->nextPts;
-                pimpl->nextPts += remFrames;
-                encodeAndWriteFrame(pimpl->fmtCtx, pimpl->codecCtx, pimpl->stream, pimpl->frame, pimpl->pkt, m_lastError);
+                ret = swr_convert(pimpl->swrCtx, pimpl->frame->extended_data, remFrames, inPtr, remFrames);
+                if (ret != remFrames) {
+                    fail(ret < 0 ? QString("Final audio conversion failed: %1").arg(avEncErrStr(ret))
+                                 : QString("Final audio conversion returned an incomplete frame"));
+                } else {
+                    pimpl->frame->pts = pimpl->nextPts;
+                    pimpl->nextPts += ret;
+                    QString error;
+                    if (!encodeAndWriteFrame(pimpl->fmtCtx, pimpl->codecCtx, pimpl->stream, pimpl->frame, pimpl->pkt, error))
+                        fail(error);
+                }
             }
-            pimpl->pendingSamples.clear();
         }
-
-        // Flush encoder
-        encodeAndWriteFrame(pimpl->fmtCtx, pimpl->codecCtx, pimpl->stream, nullptr, pimpl->pkt, m_lastError);
-        av_write_trailer(pimpl->fmtCtx);
+        if (ok) {
+            QString error;
+            if (!encodeAndWriteFrame(pimpl->fmtCtx, pimpl->codecCtx, pimpl->stream, nullptr, pimpl->pkt, error))
+                fail(error);
+        }
+        const int ret = av_write_trailer(pimpl->fmtCtx);
+        if (ret < 0) fail(QString("Failed to finalize output: %1").arg(avEncErrStr(ret)));
     }
-
     m_isOpen = false;
-
     if (pimpl->frame) av_frame_free(&pimpl->frame);
     if (pimpl->pkt) av_packet_free(&pimpl->pkt);
     if (pimpl->swrCtx) swr_free(&pimpl->swrCtx);
     if (pimpl->codecCtx) avcodec_free_context(&pimpl->codecCtx);
     if (pimpl->fmtCtx) {
         if (!(pimpl->fmtCtx->oformat->flags & AVFMT_NOFILE) && pimpl->fmtCtx->pb) {
-            avio_closep(&pimpl->fmtCtx->pb);
+            const int ret = avio_closep(&pimpl->fmtCtx->pb);
+            if (ret < 0) fail(QString("Failed to close output: %1").arg(avEncErrStr(ret)));
         }
         avformat_free_context(pimpl->fmtCtx);
         pimpl->fmtCtx = nullptr;
     }
     pimpl->stream = nullptr;
     pimpl->pendingSamples.clear();
+    m_failed = !ok;
+    return ok;
 }
 
 bool AudioEncoder::encodeBuffer(const QString& filePath,
@@ -338,19 +377,27 @@ bool AudioEncoder::encodeBuffer(const QString& filePath,
                                 int bitDepth,
                                 QString* errorOut)
 {
+    if (channels <= 0 || sampleRate <= 0 || interleavedSamples.size() % static_cast<size_t>(channels) != 0) {
+        if (errorOut) *errorOut = "Invalid sample rate, channel count, or interleaved sample buffer";
+        return false;
+    }
     AudioEncoder enc;
     if (!enc.open(filePath, format, sampleRate, channels, bitDepth)) {
         if (errorOut) *errorOut = enc.lastError();
         return false;
     }
-    int totalFrames = channels > 0 ? static_cast<int>(interleavedSamples.size()) / channels : 0;
-    if (totalFrames > 0) {
-        if (!enc.writeFrames(interleavedSamples.data(), totalFrames)) {
-            if (errorOut) *errorOut = enc.lastError();
+    const size_t totalFrames = interleavedSamples.size() / static_cast<size_t>(channels);
+    for (size_t offset = 0; offset < totalFrames;) {
+        const int count = static_cast<int>(std::min<size_t>(65536, totalFrames - offset));
+        if (!enc.writeFrames(interleavedSamples.data() + offset * channels, count)) {
             enc.close();
+            if (errorOut) *errorOut = enc.lastError();
             return false;
         }
+        offset += static_cast<size_t>(count);
     }
-    enc.close();
-    return true;
+    const bool ok = enc.close();
+    if (!ok && errorOut) *errorOut = enc.lastError();
+    if (ok && errorOut) errorOut->clear();
+    return ok;
 }
