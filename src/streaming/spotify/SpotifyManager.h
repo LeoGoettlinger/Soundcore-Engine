@@ -12,13 +12,14 @@
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QTimer>
-#include <QTcpServer>
+class OAuthCallbackServer;
 
 class SpotifyAuth : public QObject
 {
     Q_OBJECT
 public:
-    explicit SpotifyAuth(QObject* parent = nullptr);
+    // An injected network manager must outlive this object.
+    explicit SpotifyAuth(QObject* parent = nullptr, QNetworkAccessManager* networkManager = nullptr);
     ~SpotifyAuth() override;
 
     void authenticate();
@@ -49,7 +50,7 @@ private slots:
     void onTokenResponse(QNetworkReply* reply);
 
 private:
-    void startLocalServer();
+    bool startLocalServer();
     void stopLocalServer();
     void exchangeCodeForToken(const QString& code);
     void reloadCredentials();
@@ -63,7 +64,8 @@ private:
     QString m_refreshToken;
     QDateTime m_tokenExpiry;
     QNetworkAccessManager* m_networkManager = nullptr;
-    QTcpServer* m_localServer = nullptr;
+    OAuthCallbackServer* m_localServer = nullptr;
+    quint64 m_authGeneration = 0;
     QTimer* m_refreshTimer = nullptr;
 };
 

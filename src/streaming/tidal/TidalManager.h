@@ -6,7 +6,7 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QUrl>
-#include <QTcpServer>
+class OAuthCallbackServer;
 #include <QTimer>
 
 class TidalManager : public QObject
@@ -72,12 +72,14 @@ private:
     QString m_clientSecret;
     QString m_redirectUri = "http://127.0.0.1:8889/callback";
     QString m_codeVerifier;
+    QString m_oauthState;
     QString m_accessToken;
     QString m_refreshToken;
     QString m_userId;
     QString m_countryCode = "US";
     QDateTime m_tokenExpiry;
     QNetworkAccessManager* m_networkManager = nullptr;
-    QTcpServer* m_localServer = nullptr;
+    OAuthCallbackServer* m_localServer = nullptr;
+    quint64 m_authGeneration = 0;
     QTimer* m_refreshTimer = nullptr;
 };

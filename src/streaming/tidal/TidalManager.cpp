@@ -1,4 +1,5 @@
 #include "TidalManager.h"
+#include "streaming/OAuthCallbackServer.h"
 #include "core/settings/SettingsManager.h"
 #include "streaming/spotify/SpotifyManager.h" // for PKCE helpers
 #include <QDesktopServices>
@@ -11,8 +12,6 @@
 #include <QNetworkRequest>
 #include <QStandardPaths>
 #include <QTemporaryFile>
-#include <QTcpServer>
-#include <QTcpSocket>
 #include <QUrlQuery>
 #include <QDebug>
 
@@ -77,6 +76,7 @@ void TidalManager::initialize()
 
 void TidalManager::shutdown()
 {
+    ++m_authGeneration;
     stopLocalServer();
     if (m_refreshTimer) {
         m_refreshTimer->stop();
@@ -86,6 +86,7 @@ void TidalManager::shutdown()
 
 void TidalManager::logout()
 {
+    ++m_authGeneration;
     m_accessToken.clear();
     m_refreshToken.clear();
     m_userId.clear();
@@ -114,6 +115,9 @@ void TidalManager::stopLocalServer()
 
 void TidalManager::authenticate()
 {
+    ++m_authGeneration;
+    stopLocalServer();
+    if (m_refreshTimer) m_refreshTimer->stop();
     reloadCredentials();
     if (m_clientId.isEmpty()) {
         emit authenticationFailed("Tidal Client ID not configured. Enter your Tidal Client ID in Settings -> Streaming.");
@@ -124,66 +128,36 @@ void TidalManager::authenticate()
         m_networkManager = new QNetworkAccessManager(this);
     }
 
-    stopLocalServer();
-    m_localServer = new QTcpServer(this);
-    connect(m_localServer, &QTcpServer::newConnection, this, [this]() {
-        QTcpSocket* socket = m_localServer->nextPendingConnection();
-        connect(socket, &QTcpSocket::readyRead, this, [this, socket]() {
-            QString requestStr = QString::fromUtf8(socket->readAll());
-            int firstLineEnd = requestStr.indexOf("\r\n");
-            QString firstLine = (firstLineEnd != -1) ? requestStr.left(firstLineEnd) : requestStr;
-            QStringList parts = firstLine.split(' ');
-            if (parts.size() >= 2 && parts[1].startsWith("/callback")) {
-                QUrl reqUrl("http://127.0.0.1" + parts[1]);
-                QUrlQuery q(reqUrl.query());
-                QString code = q.queryItemValue("code");
-                QString error = q.queryItemValue("error");
-
-                QString html;
-                if (!code.isEmpty()) {
-                    html = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
-                           "<html><body style='font-family:sans-serif;text-align:center;padding:40px;'>"
-                           "<h1>Tidal Authentication Successful</h1>"
-                           "<p>You can close this browser tab and return to Soundcore Engine.</p></body></html>";
-                } else {
-                    html = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
-                           "<html><body><h1>Authentication Failed</h1><p>" + error.toHtmlEscaped() + "</p></body></html>";
-                }
-                socket->write(html.toUtf8());
-                socket->flush();
-                socket->disconnectFromHost();
-
-                stopLocalServer();
-                if (!code.isEmpty()) {
-                    exchangeCodeForToken(code);
-                } else {
-                    emit authenticationFailed(error.isEmpty() ? "Authorization cancelled" : error);
-                }
-            }
-        });
-    });
-
-    QUrl rUrl(m_redirectUri);
-    quint16 port = static_cast<quint16>(rUrl.port(8889));
-    if (!m_localServer->listen(QHostAddress::LocalHost, port)) {
-        emit authenticationFailed("Failed to start local Tidal auth server on port " + QString::number(port));
+    m_codeVerifier = SpotifyAuth::generateCodeVerifier();
+    m_oauthState = SpotifyAuth::generateCodeVerifier();
+    m_localServer = new OAuthCallbackServer(this);
+    connect(m_localServer, &OAuthCallbackServer::codeReceived, this, [this](const QString& code) {
         stopLocalServer();
+        exchangeCodeForToken(code);
+    });
+    connect(m_localServer, &OAuthCallbackServer::authorizationFailed, this, [this](const QString& error) {
+        stopLocalServer();
+        emit authenticationFailed(error);
+    });
+    QString error;
+    if (!m_localServer->listen(QUrl(m_redirectUri), m_oauthState, &error)) {
+        stopLocalServer();
+        emit authenticationFailed("Could not start Tidal OAuth callback: " + error);
         return;
     }
-
-    m_codeVerifier = SpotifyAuth::generateCodeVerifier();
 
     QUrl authUrl("https://login.tidal.com/authorize");
     QUrlQuery query;
     query.addQueryItem("client_id", m_clientId);
     query.addQueryItem("response_type", "code");
     query.addQueryItem("redirect_uri", m_redirectUri);
+    query.addQueryItem("state", m_oauthState);
     query.addQueryItem("code_challenge_method", "S256");
     query.addQueryItem("code_challenge", SpotifyAuth::generateCodeChallenge(m_codeVerifier));
     query.addQueryItem("scope", "user.read playback");
     authUrl.setQuery(query);
 
-    qInfo() << "Opening Tidal PKCE auth URL:" << authUrl.toString();
+    qInfo() << "Opening Tidal authorization page";
     QDesktopServices::openUrl(authUrl);
 }
 
@@ -208,7 +182,9 @@ void TidalManager::exchangeCodeForToken(const QString& code)
     }
 
     QNetworkReply* reply = m_networkManager->post(request, postData.toString(QUrl::FullyEncoded).toUtf8());
-    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+    const quint64 generation = m_authGeneration;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, generation]() {
+        if (generation != m_authGeneration) { reply->deleteLater(); return; }
         QByteArray body = reply->readAll();
         if (reply->error() == QNetworkReply::NoError) {
             QJsonDocument doc = QJsonDocument::fromJson(body);
@@ -269,7 +245,9 @@ void TidalManager::refreshToken()
     postData.addQueryItem("client_id", m_clientId);
 
     QNetworkReply* reply = m_networkManager->post(request, postData.toString(QUrl::FullyEncoded).toUtf8());
-    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+    const quint64 generation = m_authGeneration;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, generation]() {
+        if (generation != m_authGeneration) { reply->deleteLater(); return; }
         if (reply->error() == QNetworkReply::NoError) {
             QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
             QJsonObject obj = doc.object();

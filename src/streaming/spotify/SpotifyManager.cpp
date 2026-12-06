@@ -1,4 +1,5 @@
 #include "SpotifyManager.h"
+#include "streaming/OAuthCallbackServer.h"
 #include "core/settings/SettingsManager.h"
 #include <QCryptographicHash>
 #include <QDesktopServices>
@@ -12,15 +13,13 @@
 #include <QRandomGenerator>
 #include <QStandardPaths>
 #include <QTemporaryFile>
-#include <QTcpServer>
-#include <QTcpSocket>
 #include <QTimer>
 #include <QUrlQuery>
 #include <QDebug>
 
 // SpotifyAuth implementation
-SpotifyAuth::SpotifyAuth(QObject* parent)
-    : QObject(parent), m_networkManager(new QNetworkAccessManager(this))
+SpotifyAuth::SpotifyAuth(QObject* parent, QNetworkAccessManager* networkManager)
+    : QObject(parent), m_networkManager(networkManager ? networkManager : new QNetworkAccessManager(this))
 {
     reloadCredentials();
 }
@@ -47,7 +46,7 @@ QString SpotifyAuth::generateCodeVerifier()
     QString verifier;
     verifier.reserve(64);
     for (int i = 0; i < 64; ++i) {
-        quint32 idx = QRandomGenerator::global()->bounded(static_cast<quint32>(sizeof(charset) - 1));
+        quint32 idx = QRandomGenerator::system()->bounded(static_cast<quint32>(sizeof(charset) - 1));
         verifier.append(QLatin1Char(charset[idx]));
     }
     return verifier;
@@ -61,21 +60,18 @@ QString SpotifyAuth::generateCodeChallenge(const QString& verifier)
 
 void SpotifyAuth::authenticate()
 {
+    ++m_authGeneration;
+    stopLocalServer();
+    if (m_refreshTimer) m_refreshTimer->stop();
     reloadCredentials();
     if (m_clientId.isEmpty()) {
         emit authenticationFailed("Spotify Client ID not configured. Enter your Spotify Client ID in Settings -> Streaming.");
         return;
     }
 
-    stopLocalServer();
-    startLocalServer();
-    if (!m_localServer || !m_localServer->isListening()) {
-        emit authenticationFailed("Failed to start local OAuth callback server on port 8888.");
-        return;
-    }
-
     m_codeVerifier = generateCodeVerifier();
-    m_oauthState = generateCodeVerifier().left(16);
+    m_oauthState = generateCodeVerifier();
+    if (!startLocalServer()) return;
 
     QUrl authUrl("https://accounts.spotify.com/authorize");
     QUrlQuery query;
@@ -89,7 +85,7 @@ void SpotifyAuth::authenticate()
     query.addQueryItem("show_dialog", "true");
     authUrl.setQuery(query);
 
-    qInfo() << "Opening Spotify PKCE auth URL:" << authUrl.toString();
+    qInfo() << "Opening Spotify authorization page";
     QDesktopServices::openUrl(authUrl);
 }
 
@@ -102,51 +98,24 @@ void SpotifyAuth::stopLocalServer()
     }
 }
 
-void SpotifyAuth::startLocalServer()
+bool SpotifyAuth::startLocalServer()
 {
-    m_localServer = new QTcpServer(this);
-    connect(m_localServer, &QTcpServer::newConnection, this, [this]() {
-        QTcpSocket* socket = m_localServer->nextPendingConnection();
-        connect(socket, &QTcpSocket::readyRead, this, [this, socket]() {
-            QString requestStr = QString::fromUtf8(socket->readAll());
-            int firstLineEnd = requestStr.indexOf("\r\n");
-            QString firstLine = (firstLineEnd != -1) ? requestStr.left(firstLineEnd) : requestStr;
-            QStringList parts = firstLine.split(' ');
-            if (parts.size() >= 2 && parts[1].startsWith("/callback")) {
-                QUrl reqUrl("http://127.0.0.1" + parts[1]);
-                QUrlQuery q(reqUrl.query());
-                QString code = q.queryItemValue("code");
-                QString error = q.queryItemValue("error");
-
-                QString html;
-                if (!code.isEmpty()) {
-                    html = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
-                           "<html><body style='font-family:sans-serif;text-align:center;padding:40px;'>"
-                           "<h1>Spotify Authentication Successful</h1>"
-                           "<p>You can close this browser tab and return to Soundcore Engine.</p></body></html>";
-                } else {
-                    html = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
-                           "<html><body><h1>Authentication Failed</h1><p>" + error.toHtmlEscaped() + "</p></body></html>";
-                }
-                socket->write(html.toUtf8());
-                socket->flush();
-                socket->disconnectFromHost();
-
-                stopLocalServer();
-                if (!code.isEmpty()) {
-                    exchangeCodeForToken(code);
-                } else {
-                    emit authenticationFailed(error.isEmpty() ? "Authorization cancelled" : error);
-                }
-            }
-        });
+    m_localServer = new OAuthCallbackServer(this);
+    connect(m_localServer, &OAuthCallbackServer::codeReceived, this, [this](const QString& code) {
+        stopLocalServer();
+        exchangeCodeForToken(code);
     });
-
-    QUrl rUrl(m_redirectUri);
-    quint16 port = static_cast<quint16>(rUrl.port(8888));
-    if (!m_localServer->listen(QHostAddress::LocalHost, port)) {
-        qWarning() << "Failed to start Spotify auth server on port" << port << ":" << m_localServer->errorString();
+    connect(m_localServer, &OAuthCallbackServer::authorizationFailed, this, [this](const QString& error) {
+        stopLocalServer();
+        emit authenticationFailed(error);
+    });
+    QString error;
+    if (!m_localServer->listen(QUrl(m_redirectUri), m_oauthState, &error)) {
+        stopLocalServer();
+        emit authenticationFailed("Could not start Spotify OAuth callback: " + error);
+        return false;
     }
+    return true;
 }
 
 void SpotifyAuth::exchangeCodeForToken(const QString& code)
@@ -169,7 +138,9 @@ void SpotifyAuth::exchangeCodeForToken(const QString& code)
     }
 
     QNetworkReply* reply = m_networkManager->post(request, query.toString(QUrl::FullyEncoded).toUtf8());
-    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+    const quint64 generation = m_authGeneration;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, generation]() {
+        if (generation != m_authGeneration) { reply->deleteLater(); return; }
         onTokenResponse(reply);
     });
 }
@@ -229,7 +200,9 @@ void SpotifyAuth::onRefreshToken()
     query.addQueryItem("client_id", m_clientId);
 
     QNetworkReply* reply = m_networkManager->post(request, query.toString(QUrl::FullyEncoded).toUtf8());
-    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+    const quint64 generation = m_authGeneration;
+    connect(reply, &QNetworkReply::finished, this, [this, reply, generation]() {
+        if (generation != m_authGeneration) { reply->deleteLater(); return; }
         if (reply->error() == QNetworkReply::NoError) {
             QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
             QJsonObject obj = doc.object();
@@ -260,6 +233,7 @@ void SpotifyAuth::onRefreshToken()
 
 void SpotifyAuth::clearToken()
 {
+    ++m_authGeneration;
     m_accessToken.clear();
     m_refreshToken.clear();
     m_tokenExpiry = QDateTime();
@@ -279,6 +253,7 @@ void SpotifyAuth::clearToken()
 
 void SpotifyAuth::setTokens(const QString& accessToken, const QString& refreshToken, const QDateTime& expiry)
 {
+    ++m_authGeneration;
     m_accessToken = accessToken;
     m_refreshToken = refreshToken;
     m_tokenExpiry = expiry;

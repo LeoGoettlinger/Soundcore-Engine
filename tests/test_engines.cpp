@@ -4,6 +4,7 @@
 #include <QTcpSocket>
 #include <QTableView>
 #include <cmath>
+#include <cstring>
 #include <vector>
 
 #include "core/audio/AudioDecoder.h"
@@ -15,9 +16,53 @@
 #include "hardware/mixcast4/Mixcast4Manager.h"
 #include "hardware/mixcast4/Mixcast4Protocol.h"
 #include "recording/AudacityIntegration.h"
+#include "streaming/OAuthCallbackServer.h"
 #include "streaming/spotify/SpotifyManager.h"
 #include "streaming/tidal/TidalManager.h"
 #include "ui/StreamingBrowser.h"
+
+class DelayedTokenReply : public QNetworkReply
+{
+public:
+    DelayedTokenReply(const QNetworkRequest& request, QObject* parent) : QNetworkReply(parent)
+    {
+        setRequest(request);
+        setUrl(request.url());
+        open(QIODevice::ReadOnly | QIODevice::Unbuffered);
+    }
+    void abort() override {}
+    void complete(const QByteArray& data)
+    {
+        m_data = data;
+        setFinished(true);
+        emit readyRead();
+        emit finished();
+    }
+    qint64 bytesAvailable() const override { return m_data.size() + QNetworkReply::bytesAvailable(); }
+protected:
+    qint64 readData(char* data, qint64 maxSize) override
+    {
+        const qint64 count = std::min(maxSize, static_cast<qint64>(m_data.size()));
+        if (count == 0) return -1;
+        std::memcpy(data, m_data.constData(), static_cast<size_t>(count));
+        m_data.remove(0, count);
+        return count;
+    }
+private:
+    QByteArray m_data;
+};
+
+class DelayedTokenNetwork : public QNetworkAccessManager
+{
+public:
+    DelayedTokenReply* lastReply = nullptr;
+protected:
+    QNetworkReply* createRequest(Operation, const QNetworkRequest& request, QIODevice*) override
+    {
+        lastReply = new DelayedTokenReply(request, this);
+        return lastReply;
+    }
+};
 
 class SoundcoreTests : public QObject
 {
@@ -28,6 +73,8 @@ private slots:
     void testMixxxDjEngine();
     void testAudacityRecordingAndSqliteRoundTrip();
     void testStreamingPkceAndParsing();
+    void testOAuthCallbackValidation();
+    void testLogoutIgnoresLateTokenRefresh();
     void testStreamingDeckRequestCorrelation();
     void testRingBufferLockFree();
     void testSampleRateConverterBackpressure();
@@ -321,6 +368,100 @@ void SoundcoreTests::testStreamingDeckRequestCorrelation()
     QVERIFY(!dj.isDeckLoaded(4));
     for (const auto& signal : downloaded) QFile::remove(signal.at(0).toString());
     dj.shutdown();
+}
+
+void SoundcoreTests::testOAuthCallbackValidation()
+{
+    QTcpServer reserve;
+    QVERIFY(reserve.listen(QHostAddress::LocalHost, 0));
+    const quint16 port = reserve.serverPort();
+    reserve.close();
+    const QUrl redirect(QString("http://127.0.0.1:%1/custom/callback").arg(port));
+
+    OAuthCallbackServer listener;
+    QString error;
+    QVERIFY(!listener.listen(QUrl("http://example.com:8888/callback"), "secret-state", &error));
+    QVERIFY(!listener.listen(QUrl("http://127.0.0.1:8888/callback?foo=bar"), "secret-state", &error));
+    QVERIFY2(listener.listen(redirect, "secret-state", &error), qPrintable(error));
+    QSignalSpy codes(&listener, &OAuthCallbackServer::codeReceived);
+    QSignalSpy errors(&listener, &OAuthCallbackServer::authorizationFailed);
+
+    const QList<QByteArray> invalid = {
+        "/custom/callback?code=bad",
+        "/custom/callback?code=bad&state=wrong",
+        "/custom/callback?code=bad&state=secret-state&state=secret-state",
+        "/custom/callbackExtra?code=bad&state=secret-state",
+        "/custom/callback?code=bad&error=denied&state=secret-state"
+    };
+    for (const auto& target : invalid) {
+        QTcpSocket socket;
+        socket.connectToHost(QHostAddress::LocalHost, port);
+        QTRY_COMPARE_WITH_TIMEOUT(socket.state(), QAbstractSocket::ConnectedState, 5000);
+        socket.write("GET " + target + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        QTRY_VERIFY_WITH_TIMEOUT(socket.bytesAvailable() > 0, 5000);
+        QVERIFY(socket.readAll().startsWith("HTTP/1.1 400"));
+        QCOMPARE(codes.size(), 0);
+        QCOMPARE(errors.size(), 0);
+    }
+    // A valid request split across TCP packets is only accepted once complete.
+    QTcpSocket socket;
+    socket.connectToHost(QHostAddress::LocalHost, port);
+    QTRY_COMPARE_WITH_TIMEOUT(socket.state(), QAbstractSocket::ConnectedState, 5000);
+    socket.write("GET /custom/callback?code=works&state=");
+    socket.flush();
+    QTest::qWait(30);
+    QCOMPARE(codes.size(), 0);
+    socket.write("secret-state HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    QTRY_COMPARE_WITH_TIMEOUT(codes.size(), 1, 5000);
+    QCOMPARE(codes.at(0).at(0).toString(), QString("works"));
+    QTRY_VERIFY_WITH_TIMEOUT(socket.bytesAvailable() > 0, 5000);
+    QVERIFY(socket.readAll().startsWith("HTTP/1.1 200"));
+
+    // A valid provider cancellation is reported, not mistaken for a code.
+    OAuthCallbackServer cancelled;
+    QVERIFY2(cancelled.listen(redirect, "next-state", &error), qPrintable(error));
+    QSignalSpy cancelledErrors(&cancelled, &OAuthCallbackServer::authorizationFailed);
+    QTcpSocket denied;
+    denied.connectToHost(QHostAddress::LocalHost, port);
+    QTRY_COMPARE_WITH_TIMEOUT(denied.state(), QAbstractSocket::ConnectedState, 5000);
+    denied.write("GET /custom/callback?error=access_denied&state=next-state HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    QTRY_COMPARE_WITH_TIMEOUT(cancelledErrors.size(), 1, 5000);
+    QCOMPARE(cancelledErrors.at(0).at(0).toString(), QString("access_denied"));
+}
+
+void SoundcoreTests::testLogoutIgnoresLateTokenRefresh()
+{
+    auto& settings = SettingsManager::instance();
+    const QString oldClient = settings.spotifyClientId();
+    const QVariant oldAccess = settings.value("streaming/spotify/accessToken");
+    const QVariant oldRefresh = settings.value("streaming/spotify/refreshToken");
+    const QVariant oldExpiry = settings.value("streaming/spotify/tokenExpiry");
+    settings.setSpotifyClientId("test-client");
+
+    DelayedTokenNetwork network;
+    SpotifyAuth auth(nullptr, &network);
+    QSignalSpy refreshed(&auth, &SpotifyAuth::tokenRefreshed);
+    auth.setTokens("access", "refresh", QDateTime::currentDateTime().addSecs(3600));
+    auth.onRefreshToken();
+    QVERIFY(network.lastReply);
+    DelayedTokenReply* stale = network.lastReply;
+    auth.clearToken();
+    stale->complete(R"({"access_token":"late-token","refresh_token":"late-refresh","expires_in":3600})");
+    QVERIFY(!auth.isAuthenticated());
+    QCOMPARE(refreshed.size(), 0);
+    QCOMPARE(settings.value("streaming/spotify/accessToken").toString(), QString());
+
+    auth.setTokens("access", "refresh", QDateTime::currentDateTime().addSecs(3600));
+    auth.onRefreshToken();
+    network.lastReply->complete(R"({"access_token":"new-token","refresh_token":"new-refresh","expires_in":3600})");
+    QCOMPARE(auth.accessToken(), QString("new-token"));
+    QCOMPARE(refreshed.size(), 1);
+
+    settings.setSpotifyClientId(oldClient);
+    settings.setValue("streaming/spotify/accessToken", oldAccess);
+    settings.setValue("streaming/spotify/refreshToken", oldRefresh);
+    settings.setValue("streaming/spotify/tokenExpiry", oldExpiry);
+    settings.save();
 }
 
 void SoundcoreTests::testStreamingPkceAndParsing()

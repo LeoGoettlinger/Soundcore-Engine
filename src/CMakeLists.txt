@@ -81,6 +81,7 @@ target_include_directories(SoundcoreHardware PUBLIC
 
 # Streaming Library
 add_library(SoundcoreStreaming STATIC
+    streaming/OAuthCallbackServer.cpp
     streaming/spotify/SpotifyManager.cpp
     streaming/tidal/TidalManager.cpp
 )
