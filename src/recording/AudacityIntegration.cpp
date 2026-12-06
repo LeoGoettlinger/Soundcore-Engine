@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 namespace {
@@ -1208,9 +1209,11 @@ bool AudacityIntegration::exportAudio(const QString& filePath, const QString& fo
 {
     std::vector<float> mixdown;
     int sr = 48000;
+    int sourceRate = 48000;
     {
         QMutexLocker locker(&pimpl->mutex);
-        sr = sampleRate > 0 ? sampleRate : pimpl->sampleRate;
+        sourceRate = pimpl->sampleRate;
+        sr = sampleRate > 0 ? sampleRate : sourceRate;
         size_t maxFrames = 0;
         bool anySolo = false;
         for (const auto& t : pimpl->tracks) {
@@ -1238,6 +1241,30 @@ bool AudacityIntegration::exportAudio(const QString& filePath, const QString& fo
         for (float& s : mixdown) {
             s = std::tanh(s * mv);
         }
+    }
+
+    // The mixdown contains project-rate samples; changing only the encoder's
+    // sample-rate metadata changes pitch and duration instead of resampling.
+    if (sr != sourceRate) {
+        const size_t inputFrames = mixdown.size() / 2;
+        const double estimated = std::ceil(static_cast<double>(inputFrames) * sr / sourceRate) + 64;
+        if (!std::isfinite(estimated) || estimated > static_cast<double>(mixdown.max_size() / 2)) {
+            emit errorOccurred(tr("Requested export sample rate produces an output that is too large"));
+            return false;
+        }
+        const size_t capacity = static_cast<size_t>(estimated);
+        std::vector<float> converted(capacity * 2);
+        size_t inputDone = 0;
+        size_t outputDone = 0;
+        soxr_io_spec_t io = soxr_io_spec(SOXR_FLOAT32_I, SOXR_FLOAT32_I);
+        soxr_error_t error = soxr_oneshot(sourceRate, sr, 2, mixdown.data(), inputFrames, &inputDone,
+                                          converted.data(), capacity, &outputDone, &io, nullptr, nullptr);
+        if (error || inputDone != inputFrames) {
+            emit errorOccurred(tr("Could not resample export audio: %1").arg(error ? QString::fromUtf8(error) : tr("incomplete conversion")));
+            return false;
+        }
+        converted.resize(outputDone * 2);
+        mixdown.swap(converted);
     }
 
     QString err;

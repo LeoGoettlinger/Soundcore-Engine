@@ -75,6 +75,7 @@ private slots:
     void testMixxxDjEngine();
     void testAudacityRecordingAndSqliteRoundTrip();
     void testProjectSafety();
+    void testRecordingExportSampleRate();
     void testStreamingPkceAndParsing();
     void testOAuthCallbackValidation();
     void testLogoutIgnoresLateTokenRefresh();
@@ -282,6 +283,34 @@ void SoundcoreTests::testAudacityRecordingAndSqliteRoundTrip()
     QVERIFY(decExport.valid);
 
     rec2.shutdown();
+    rec.shutdown();
+}
+
+void SoundcoreTests::testRecordingExportSampleRate()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    AudacityIntegration rec;
+    QVERIFY(rec.initialize());
+    QVERIFY(rec.createProject(48000, 2));
+    QVERIFY(rec.startRecording());
+    auto input = makeSineStereo(48000, 0.5, 440.0, 0.4f);
+    std::vector<float> output(input.size());
+    rec.processAudio(input.data(), 2, output.data(), 2, static_cast<int>(input.size() / 2), 48000);
+    rec.stopRecording();
+
+    const QString path = dir.filePath("resampled.wav");
+    QVERIFY(rec.exportAudio(path, "WAV", 24000, 16));
+    auto decoded = AudioDecoder::decodeFile(path, 24000, 2);
+    QVERIFY2(decoded.valid, qPrintable(decoded.error));
+    QCOMPARE(decoded.sampleRate, 24000);
+    QVERIFY(std::abs(decoded.durationSeconds - 0.5) < 0.01);
+    const size_t frames = decoded.samples.size() / 2;
+    int crossings = 0;
+    for (size_t i = 1; i < frames; ++i)
+        if (decoded.samples[(i - 1) * 2] <= 0 && decoded.samples[i * 2] > 0) ++crossings;
+    const double frequency = crossings * 24000.0 / frames;
+    QVERIFY(std::abs(frequency - 440.0) < 5.0);
     rec.shutdown();
 }
 
