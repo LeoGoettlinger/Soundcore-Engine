@@ -36,7 +36,8 @@ public:
 
     void search(const QString& query, int limit = 20, int offset = 0);
     void getTrack(const QString& trackId);
-    void play(const QString& trackId, const QString& title = QString());
+    void play(const QString& trackId, const QString& title = QString(),
+              const QString& requestId = QString());
     void pause();
     void stop();
     void seek(int position);

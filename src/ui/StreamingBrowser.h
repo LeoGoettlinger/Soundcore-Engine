@@ -32,6 +32,8 @@ private slots:
 private:
     void setupUi();
     void loadSelectedRowToDeck(int deck);
+    void finishDeckRequest(const QString& path, const QString& title, const QString& requestId, const QString& service);
+    void forgetDeckRequest(const QString& requestId);
 
     MixxxIntegration* m_mixxx = nullptr;
     QComboBox* m_serviceCombo = nullptr;

@@ -136,7 +136,8 @@ public:
 signals:
     void devicesUpdated(const QVector<Device>& devices);
     void playbackStarted(const QString& trackUri);
-    void previewDownloaded(const QString& localAudioPath, const QString& title);
+    void previewDownloaded(const QString& localAudioPath, const QString& title, const QString& requestId);
+    void previewDownloadFailed(const QString& requestId);
     void playbackPaused();
     void playbackStopped();
     void positionChanged(int positionMs);
