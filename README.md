@@ -18,7 +18,7 @@ A unified Linux desktop application combining a **4-deck DJ mixing engine** and 
 - Non-destructive multi-track editing (cut, copy, paste, split, undo/redo)
 - Per-track FX rack with dynamic per-effect parameter controls (`Amplify`, `Normalize`, `Fade In`, `Fade Out`, `EQ`, `Compressor`, `Reverb`, `Delay`, `Noise Reduction`)
 - Multi-format import & export via FFmpeg (`WAV`, `FLAC`, `MP3`, `OGG`, `M4A`, `AIFF`)
-- Native SQLite-backed `.aup3` project save/load
+- SQLite-backed Soundcore project save/load (`.sceproj`); older Soundcore-generated `.aup3` files can still be opened. Native Audacity `.aup3` projects are **not** supported.
 
 ### Mixcast 4 Hardware Integration
 - USB HID polling and command control via `hidapi` / `libusb`
@@ -107,7 +107,7 @@ Soundcore-Engine/
 ├── src/
 │   ├── core/                   # AudioEngine, AudioDecoder/Encoder, RingBuffer, SettingsManager
 │   ├── dj/                     # MixxxIntegration (4-deck DSP, FX, hotcues, loops, library)
-│   ├── recording/              # AudacityIntegration (tracks, edits, FX, .aup3 SQLite)
+│   ├── recording/              # Recording engine (tracks, edits, FX, Soundcore SQLite projects)
 │   ├── hardware/
 │   │   ├── mixcast4/           # Mixcast 4 USB HID driver, protocol codec, presets
 │   │   └── usb_audio/          # USB audio device & libsoxr sample rate helpers

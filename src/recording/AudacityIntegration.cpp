@@ -13,6 +13,7 @@
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
+#include <QSet>
 #include <QStandardPaths>
 #include <QTimer>
 #include <QUuid>
@@ -262,6 +263,37 @@ static bool ensureSchema(QSqlDatabase& db)
     return ok;
 }
 
+// v1.0.4 and earlier used this private schema with a misleading .aup3
+// extension and no SQLite application_id. Recognize only that exact legacy
+// shape, not arbitrary SQLite databases or native Audacity projects.
+static bool isSoundcoreProject(QSqlDatabase& db)
+{
+    QSqlQuery q(db);
+    if (!q.exec("PRAGMA application_id") || !q.next()) return false;
+    const int id = q.value(0).toInt();
+    if (id != 0 && id != 1396917553) return false; // 'SCE1'
+
+    if (!q.exec("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")) return false;
+    QSet<QString> tables;
+    while (q.next()) {
+        const QString type = q.value(0).toString();
+        if (type == "table") tables.insert(q.value(1).toString());
+        else if (id == 0 || type != "trigger") return false;
+    }
+    if (tables != QSet<QString>{"project", "tracks"}) return false;
+
+    auto columnsMatch = [&db](const QString& table, const QSet<QString>& expected) {
+        QSqlQuery columns(db);
+        if (!columns.exec("PRAGMA table_info(" + table + ")")) return false;
+        QSet<QString> names;
+        while (columns.next()) names.insert(columns.value(1).toString());
+        return names == expected;
+    };
+    return columnsMatch("project", {"id", "sample_rate", "channels", "created_at", "modified_at"}) &&
+           columnsMatch("tracks", {"id", "project_id", "name", "channel_count", "input_channel", "muted",
+                                   "solo", "gain", "pan", "monitor_mode", "armed", "sequence_id", "audio_blob"});
+}
+
 bool AudacityIntegration::initialize()
 {
     if (pimpl->initialized)
@@ -396,42 +428,49 @@ bool AudacityIntegration::openProject(const QString& filePath)
     {
         QSqlDatabase openDb = QSqlDatabase::addDatabase("QSQLITE", tmpConn);
         openDb.setDatabaseName(filePath);
+        openDb.setConnectOptions("QSQLITE_OPEN_READONLY");
         if (openDb.open()) {
             QSqlQuery pq(openDb);
-            if (pq.exec("SELECT sample_rate, channels FROM project LIMIT 1") && pq.next()) {
+            ok = isSoundcoreProject(openDb) &&
+                 pq.exec("SELECT sample_rate, channels FROM project WHERE id = 1") && pq.next();
+            if (ok) {
                 sr = pq.value(0).toInt();
                 ch = pq.value(1).toInt();
+                ok = sr > 0 && ch > 0;
             }
 
             QSqlQuery tq(openDb);
-            if (tq.exec("SELECT name, channel_count, input_channel, muted, solo, gain, pan, monitor_mode, armed, audio_blob FROM tracks ORDER BY sequence_id ASC")) {
-                while (tq.next()) {
-                    RecTrack t;
-                    t.name = tq.value(0).toString();
-                    t.channels = tq.value(1).toInt();
-                    t.inputChannel = tq.value(2).toInt();
-                    t.muted = tq.value(3).toBool();
-                    t.solo = tq.value(4).toBool();
-                    t.volume = tq.value(5).toFloat();
-                    t.pan = tq.value(6).toFloat();
-                    t.monitorMode = tq.value(7).toInt();
-                    t.armed = tq.value(8).toBool();
-                    QByteArray blob = tq.value(9).toByteArray();
-                    if (!blob.isEmpty() && blob.size() % static_cast<int>(sizeof(float)) == 0) {
-                        t.samples.resize(static_cast<size_t>(blob.size()) / sizeof(float));
-                        std::memcpy(t.samples.data(), blob.constData(), static_cast<size_t>(blob.size()));
-                    }
-                    loadedTracks.append(std::move(t));
+            if (ok) ok = tq.exec("SELECT name, channel_count, input_channel, muted, solo, gain, pan, monitor_mode, armed, audio_blob FROM tracks ORDER BY sequence_id ASC");
+            while (ok && tq.next()) {
+                RecTrack t;
+                t.name = tq.value(0).toString();
+                t.channels = tq.value(1).toInt();
+                t.inputChannel = tq.value(2).toInt();
+                t.muted = tq.value(3).toBool();
+                t.solo = tq.value(4).toBool();
+                t.volume = tq.value(5).toFloat();
+                t.pan = tq.value(6).toFloat();
+                t.monitorMode = tq.value(7).toInt();
+                t.armed = tq.value(8).toBool();
+                QByteArray blob = tq.value(9).toByteArray();
+                if (blob.size() % (2 * static_cast<int>(sizeof(float))) != 0) {
+                    ok = false;
+                    break;
                 }
-                ok = true;
+                if (!blob.isEmpty()) {
+                    t.samples.resize(static_cast<size_t>(blob.size()) / sizeof(float));
+                    std::memcpy(t.samples.data(), blob.constData(), static_cast<size_t>(blob.size()));
+                }
+                loadedTracks.append(std::move(t));
             }
+            if (tq.lastError().isValid()) ok = false;
             openDb.close();
         }
     }
     QSqlDatabase::removeDatabase(tmpConn);
 
     if (!ok) {
-        emit errorOccurred(tr("Failed to open AUP3 project file: %1").arg(filePath));
+        emit errorOccurred(tr("Not a valid Soundcore project (native Audacity projects are not supported): %1").arg(filePath));
         return false;
     }
 
@@ -460,7 +499,7 @@ bool AudacityIntegration::saveProject(const QString& filePath)
     if (path.isEmpty()) {
         QString docs = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
         QDir().mkpath(docs);
-        path = docs + "/SoundcoreProject_" + QDateTime::currentDateTime().toString("yyyyMMdd_hhmmss") + ".aup3";
+        path = docs + "/SoundcoreProject_" + QDateTime::currentDateTime().toString("yyyyMMdd_hhmmss") + ".sceproj";
     }
 
     QVector<RecTrack> copyTracks;
@@ -475,22 +514,27 @@ bool AudacityIntegration::saveProject(const QString& filePath)
 
     QString tmpConn = QString("AudacitySave_%1").arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
     bool ok = false;
+    const bool existed = QFileInfo::exists(path);
     {
         QSqlDatabase saveDb = QSqlDatabase::addDatabase("QSQLITE", tmpConn);
         saveDb.setDatabaseName(path);
         if (saveDb.open()) {
-            ensureSchema(saveDb);
+            // Never modify an existing unrelated SQLite database or Audacity file.
+            ok = (!existed || isSoundcoreProject(saveDb)) && saveDb.transaction();
+            if (ok) ok = ensureSchema(saveDb);
             QSqlQuery q(saveDb);
-            q.exec("DELETE FROM tracks");
-            q.exec("DELETE FROM project");
-
-            q.prepare("INSERT INTO project (id, sample_rate, channels, created_at, modified_at) VALUES (1, ?, ?, ?, ?)");
-            q.addBindValue(sr);
-            q.addBindValue(ch);
-            QString now = QDateTime::currentDateTime().toString(Qt::ISODate);
-            q.addBindValue(now);
-            q.addBindValue(now);
-            ok = q.exec();
+            if (ok) ok = q.exec("PRAGMA application_id = 1396917553");
+            if (ok) ok = q.exec("DELETE FROM tracks");
+            if (ok) ok = q.exec("DELETE FROM project");
+            if (ok) {
+                q.prepare("INSERT INTO project (id, sample_rate, channels, created_at, modified_at) VALUES (1, ?, ?, ?, ?)");
+                q.addBindValue(sr);
+                q.addBindValue(ch);
+                QString now = QDateTime::currentDateTime().toString(Qt::ISODate);
+                q.addBindValue(now);
+                q.addBindValue(now);
+                ok = q.exec();
+            }
 
             for (int i = 0; i < copyTracks.size() && ok; ++i) {
                 const auto& t = copyTracks[i];
@@ -510,11 +554,13 @@ bool AudacityIntegration::saveProject(const QString& filePath)
                 QByteArray blob;
                 if (!t.samples.empty()) {
                     blob = QByteArray(reinterpret_cast<const char*>(t.samples.data()),
-                                      static_cast<int>(t.samples.size() * sizeof(float)));
+                                      static_cast<qsizetype>(t.samples.size() * sizeof(float)));
                 }
                 tq.addBindValue(blob);
                 ok = tq.exec();
             }
+            if (ok) ok = saveDb.commit();
+            if (!ok) saveDb.rollback();
             saveDb.close();
         }
     }

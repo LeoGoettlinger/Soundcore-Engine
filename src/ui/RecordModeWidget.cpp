@@ -464,7 +464,7 @@ void RecordModeWidget::openProjectDialog()
 {
     QString file = QFileDialog::getOpenFileName(this, tr("Open Project"),
         QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation),
-        tr("Soundcore / Audacity Project (*.aup3);;All Files (*)"));
+        tr("Soundcore Projects (*.sceproj *.aup3);;All Files (*)"));
     if (!file.isEmpty() && m_audacity) {
         if (m_audacity->openProject(file)) {
             createTrack(m_audacity->trackCount());
@@ -480,8 +480,8 @@ void RecordModeWidget::saveProjectDialog(bool saveAs)
     QString path = m_audacity->currentProjectPath();
     if (saveAs || path.isEmpty()) {
         path = QFileDialog::getSaveFileName(this, tr("Save Project"),
-            QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation) + "/project.aup3",
-            tr("Soundcore Project (*.aup3)"));
+            QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation) + "/project.sceproj",
+            tr("Soundcore Project (*.sceproj)"));
         if (path.isEmpty()) return;
     }
     if (m_audacity->saveProject(path)) {

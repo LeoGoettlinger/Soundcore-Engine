@@ -2,6 +2,8 @@
 #include <QTemporaryDir>
 #include <QTcpServer>
 #include <QTcpSocket>
+#include <QSqlDatabase>
+#include <QSqlQuery>
 #include <QTableView>
 #include <cmath>
 #include <cstring>
@@ -72,6 +74,7 @@ private slots:
     void testAudioEncodeDecodeRoundTrip();
     void testMixxxDjEngine();
     void testAudacityRecordingAndSqliteRoundTrip();
+    void testProjectSafety();
     void testStreamingPkceAndParsing();
     void testOAuthCallbackValidation();
     void testLogoutIgnoresLateTokenRefresh();
@@ -280,6 +283,86 @@ void SoundcoreTests::testAudacityRecordingAndSqliteRoundTrip()
 
     rec2.shutdown();
     rec.shutdown();
+}
+
+void SoundcoreTests::testProjectSafety()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString project = dir.filePath("session.sceproj");
+    const QString foreign = dir.filePath("audacity.aup3");
+    AudacityIntegration rec;
+    QVERIFY(rec.initialize());
+    rec.setTrackName(0, "Original");
+    QVERIFY(rec.saveProject(project));
+
+    // Force an error after the first new track is inserted. The transaction
+    // must roll back both DELETEs and all earlier INSERTs.
+    {
+        QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", "project_safety");
+        db.setDatabaseName(project);
+        QVERIFY(db.open());
+        QSqlQuery q(db);
+        QVERIFY(q.exec("CREATE TRIGGER fail_second BEFORE INSERT ON tracks WHEN NEW.sequence_id = 1 BEGIN SELECT RAISE(ABORT, 'forced failure'); END"));
+    }
+    QSqlDatabase::removeDatabase("project_safety");
+    rec.setTrackName(0, "Changed");
+    QVERIFY(rec.addTrack());
+    QVERIFY(!rec.saveProject());
+    QCOMPARE(rec.currentProjectPath(), project);
+    AudacityIntegration loaded;
+    QVERIFY(loaded.initialize());
+    QVERIFY(loaded.openProject(project));
+    QCOMPARE(loaded.trackCount(), 1);
+    QCOMPARE(loaded.trackName(0), QString("Original"));
+
+    // A native/foreign SQLite project is never modified, even if selected as
+    // the save destination. It cannot be opened as a Soundcore project.
+    {
+        QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", "foreign_project");
+        db.setDatabaseName(foreign);
+        QVERIFY(db.open());
+        QSqlQuery q(db);
+        QVERIFY(q.exec("CREATE TABLE project (id INTEGER PRIMARY KEY, doc BLOB)"));
+        QVERIFY(q.exec("INSERT INTO project VALUES (1, X'01234567')"));
+    }
+    QSqlDatabase::removeDatabase("foreign_project");
+    QFile beforeFile(foreign);
+    QVERIFY(beforeFile.open(QIODevice::ReadOnly));
+    const QByteArray before = beforeFile.readAll();
+    beforeFile.close();
+    QVERIFY(!rec.saveProject(foreign));
+    QVERIFY(!loaded.openProject(foreign));
+    QCOMPARE(loaded.trackName(0), QString("Original"));
+    QVERIFY(beforeFile.open(QIODevice::ReadOnly));
+    QCOMPARE(beforeFile.readAll(), before);
+    beforeFile.close();
+
+    // Old Soundcore files without an application_id remain readable, and
+    // a malformed interleaved-float blob fails rather than silently losing audio.
+    {
+        QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", "legacy_project");
+        db.setDatabaseName(project);
+        QVERIFY(db.open());
+        QSqlQuery q(db);
+        QVERIFY(q.exec("DROP TRIGGER fail_second"));
+        QVERIFY(q.exec("PRAGMA application_id = 0"));
+    }
+    QSqlDatabase::removeDatabase("legacy_project");
+    QVERIFY(loaded.openProject(project));
+    QVERIFY(loaded.saveProject());
+    {
+        QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", "corrupt_project");
+        db.setDatabaseName(project);
+        QVERIFY(db.open());
+        QSqlQuery q(db);
+        QVERIFY(q.exec("UPDATE tracks SET audio_blob = X'01020304'"));
+    }
+    QSqlDatabase::removeDatabase("corrupt_project");
+    QVERIFY(!loaded.openProject(project));
+    QCOMPARE(loaded.trackName(0), QString("Original"));
+    rec.shutdown();
+    loaded.shutdown();
 }
 
 void SoundcoreTests::testStreamingDeckRequestCorrelation()
