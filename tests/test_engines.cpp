@@ -5,6 +5,7 @@
 #include <QSqlDatabase>
 #include <QSqlQuery>
 #include <QTableView>
+#include <QMessageBox>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -78,6 +79,7 @@ private slots:
     void testMixxxDjEngine();
     void testAudacityRecordingAndSqliteRoundTrip();
     void testProjectSafety();
+    void testUnsavedProjectProtection();
     void testRecordingExportSampleRate();
     void testRecordingInputSafety();
     void testRecordingModeAndProjectUi();
@@ -288,6 +290,105 @@ void SoundcoreTests::testAudacityRecordingAndSqliteRoundTrip()
     QVERIFY(decExport.valid);
 
     rec2.shutdown();
+    rec.shutdown();
+}
+
+void SoundcoreTests::testUnsavedProjectProtection()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    AudacityIntegration rec;
+    QVERIFY(rec.initialize());
+    QVERIFY(!rec.isProjectModified());
+    RecordModeWidget widget(&rec);
+    const QString path = dir.filePath("saved.sceproj");
+    QVERIFY(rec.saveProject(path));
+    QVERIFY(!rec.isProjectModified());
+    rec.setTrackName(0, "Unchanged name is a no-op");
+    QVERIFY(rec.isProjectModified());
+    QVERIFY(rec.saveProject());
+    QVERIFY(!rec.isProjectModified());
+    rec.setTrackName(0, "Unchanged name is a no-op");
+    QVERIFY(!rec.isProjectModified());
+    rec.setTrackMute(0, true);
+    QVERIFY(rec.isProjectModified());
+    QVERIFY(rec.saveProject());
+    rec.setTrackVolume(0, 0.5f);
+    QVERIFY(rec.isProjectModified());
+    QVERIFY(rec.saveProject());
+    rec.setTrackPan(0, -0.5f);
+    QVERIFY(rec.isProjectModified());
+    QVERIFY(rec.saveProject());
+    rec.setTrackInputChannel(0, 1);
+    QVERIFY(rec.isProjectModified());
+    QVERIFY(rec.saveProject());
+    rec.setTrackInputChannel(0, 0);
+    QVERIFY(rec.saveProject());
+
+    // A snapshot taken during capture is clean only until the next block.
+    QVERIFY(rec.startRecording());
+    QVERIFY(rec.isProjectModified());
+    QVERIFY(rec.saveProject());
+    QVERIFY(!rec.isProjectModified());
+    auto input = makeSineStereo(48000, 0.02, 330);
+    std::vector<float> output(input.size());
+    rec.processAudio(input.data(), 2, output.data(), 2, static_cast<int>(input.size() / 2), 48000);
+    QVERIFY(rec.isProjectModified());
+    rec.stopRecording();
+
+    bool promptSeen = false;
+    auto choose = [&](QMessageBox::StandardButton choice) {
+        QTimer::singleShot(0, &widget, [&promptSeen, choice]() {
+            auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            if (box) {
+                promptSeen = true;
+                box->done(choice);
+            }
+        });
+    };
+    const auto original = rec.getWaveformData(0, 0, 100);
+    choose(QMessageBox::Cancel);
+    widget.newProject();
+    QVERIFY(promptSeen);
+    QVERIFY(rec.isProjectModified());
+    QCOMPARE(rec.currentProjectPath(), path);
+    QCOMPARE(rec.getWaveformData(0, 0, 100), original);
+
+    // A failed save must not allow the new-project action to discard edits.
+    {
+        QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", "fail_unsaved_save");
+        db.setDatabaseName(path);
+        QVERIFY(db.open());
+        QSqlQuery q(db);
+        QVERIFY(q.exec("CREATE TRIGGER fail_save BEFORE INSERT ON tracks BEGIN SELECT RAISE(ABORT, 'forced failure'); END"));
+    }
+    QSqlDatabase::removeDatabase("fail_unsaved_save");
+    promptSeen = false;
+    choose(QMessageBox::Save);
+    widget.newProject();
+    QVERIFY(promptSeen);
+    QVERIFY(rec.isProjectModified());
+    QCOMPARE(rec.getWaveformData(0, 0, 100), original);
+    {
+        QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", "restore_unsaved_save");
+        db.setDatabaseName(path);
+        QVERIFY(db.open());
+        QSqlQuery q(db);
+        QVERIFY(q.exec("DROP TRIGGER fail_save"));
+    }
+    QSqlDatabase::removeDatabase("restore_unsaved_save");
+
+    promptSeen = false;
+    choose(QMessageBox::Save);
+    widget.newProject();
+    QVERIFY(promptSeen);
+    QVERIFY(!rec.isProjectModified());
+    QCOMPARE(rec.trackCount(), 14);
+    AudacityIntegration saved;
+    QVERIFY(saved.initialize());
+    QVERIFY(saved.openProject(path));
+    QCOMPARE(saved.getWaveformData(0, 0, 100), original);
+    saved.shutdown();
     rec.shutdown();
 }
 

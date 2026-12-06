@@ -176,6 +176,9 @@ struct AudacityIntegration::Impl {
     int audioCallbackId = -1;
     QMutex mutex;
     QString projectPath;
+    quint64 projectGeneration = 0;
+    quint64 revision = 0;
+    quint64 savedRevision = 0;
     int sampleRate = 48000;
     int projectChannels = 2;
 
@@ -203,6 +206,7 @@ struct AudacityIntegration::Impl {
 
     void pushUndo()
     {
+        ++revision;
         UndoSnapshot snap;
         snap.tracks = tracks;
         snap.duration = projectDuration;
@@ -399,6 +403,8 @@ bool AudacityIntegration::createProject(int sampleRate, int channels)
         pimpl->undoStack.clear();
         pimpl->redoStack.clear();
         pimpl->projectPath.clear();
+        ++pimpl->projectGeneration;
+        pimpl->savedRevision = ++pimpl->revision;
         pimpl->projectDuration = 0.0;
         pimpl->playheadFrame = 0;
         pimpl->recording = false;
@@ -490,6 +496,8 @@ bool AudacityIntegration::openProject(const QString& filePath)
         pimpl->undoStack.clear();
         pimpl->redoStack.clear();
         pimpl->projectPath = filePath;
+        ++pimpl->projectGeneration;
+        pimpl->savedRevision = ++pimpl->revision;
         pimpl->playheadFrame = 0;
         pimpl->recomputeDuration();
     }
@@ -503,7 +511,11 @@ bool AudacityIntegration::openProject(const QString& filePath)
 
 bool AudacityIntegration::saveProject(const QString& filePath)
 {
-    QString path = filePath.isEmpty() ? pimpl->projectPath : filePath;
+    QString path;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        path = filePath.isEmpty() ? pimpl->projectPath : filePath;
+    }
     if (path.isEmpty()) {
         QString docs = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
         QDir().mkpath(docs);
@@ -511,11 +523,15 @@ bool AudacityIntegration::saveProject(const QString& filePath)
     }
 
     QVector<RecTrack> copyTracks;
+    quint64 snapshotRevision = 0;
+    quint64 snapshotGeneration = 0;
     int sr = 48000;
     int ch = 2;
     {
         QMutexLocker locker(&pimpl->mutex);
         copyTracks = pimpl->tracks;
+        snapshotRevision = pimpl->revision;
+        snapshotGeneration = pimpl->projectGeneration;
         sr = pimpl->sampleRate;
         ch = pimpl->projectChannels;
     }
@@ -579,9 +595,18 @@ bool AudacityIntegration::saveProject(const QString& filePath)
         return false;
     }
 
+    bool sameProject = false;
     {
         QMutexLocker locker(&pimpl->mutex);
-        pimpl->projectPath = path;
+        sameProject = pimpl->projectGeneration == snapshotGeneration;
+        if (sameProject) {
+            pimpl->projectPath = path;
+            pimpl->savedRevision = snapshotRevision;
+        }
+    }
+    if (!sameProject) {
+        emit errorOccurred(tr("The project changed while saving; the current project was not saved."));
+        return false;
     }
     emit projectSaved(path);
     return true;
@@ -591,6 +616,12 @@ QString AudacityIntegration::currentProjectPath() const
 {
     QMutexLocker locker(&pimpl->mutex);
     return pimpl->projectPath;
+}
+
+bool AudacityIntegration::isProjectModified() const
+{
+    QMutexLocker locker(&pimpl->mutex);
+    return pimpl->revision != pimpl->savedRevision;
 }
 
 int AudacityIntegration::projectSampleRate() const
@@ -615,6 +646,7 @@ bool AudacityIntegration::addTrack(int channels)
         track.channels = channels;
         track.inputChannel = pimpl->tracks.size();
         pimpl->tracks.append(track);
+        ++pimpl->revision;
         idx = pimpl->tracks.size() - 1;
     }
     emit trackAdded(idx);
@@ -638,8 +670,10 @@ bool AudacityIntegration::removeTrack(int trackIndex)
 void AudacityIntegration::setTrackName(int trackIndex, const QString& name)
 {
     QMutexLocker locker(&pimpl->mutex);
-    if (trackIndex >= 0 && trackIndex < pimpl->tracks.size())
+    if (trackIndex >= 0 && trackIndex < pimpl->tracks.size() && pimpl->tracks[trackIndex].name != name) {
         pimpl->tracks[trackIndex].name = name;
+        ++pimpl->revision;
+    }
 }
 
 QString AudacityIntegration::trackName(int trackIndex) const
@@ -652,8 +686,11 @@ QString AudacityIntegration::trackName(int trackIndex) const
 void AudacityIntegration::setTrackInputChannel(int trackIndex, int inputChannel)
 {
     QMutexLocker locker(&pimpl->mutex);
-    if (trackIndex >= 0 && trackIndex < pimpl->tracks.size())
-        pimpl->tracks[trackIndex].inputChannel = std::max(0, inputChannel);
+    inputChannel = std::max(0, inputChannel);
+    if (trackIndex >= 0 && trackIndex < pimpl->tracks.size() && pimpl->tracks[trackIndex].inputChannel != inputChannel) {
+        pimpl->tracks[trackIndex].inputChannel = inputChannel;
+        ++pimpl->revision;
+    }
 }
 
 int AudacityIntegration::trackInputChannel(int trackIndex) const
@@ -748,7 +785,10 @@ void AudacityIntegration::setTrackArmed(int trackIndex, bool armed)
         QMutexLocker locker(&pimpl->mutex);
         if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
             return;
-        pimpl->tracks[trackIndex].armed = armed;
+        if (pimpl->tracks[trackIndex].armed != armed) {
+            pimpl->tracks[trackIndex].armed = armed;
+            ++pimpl->revision;
+        }
     }
     emit trackArmedChanged(trackIndex, armed);
 }
@@ -848,7 +888,10 @@ void AudacityIntegration::setTrackMute(int trackIndex, bool muted)
         QMutexLocker locker(&pimpl->mutex);
         if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
             return;
-        pimpl->tracks[trackIndex].muted = muted;
+        if (pimpl->tracks[trackIndex].muted != muted) {
+            pimpl->tracks[trackIndex].muted = muted;
+            ++pimpl->revision;
+        }
     }
     emit trackMuteChanged(trackIndex, muted);
 }
@@ -866,7 +909,10 @@ void AudacityIntegration::setTrackSolo(int trackIndex, bool solo)
         QMutexLocker locker(&pimpl->mutex);
         if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
             return;
-        pimpl->tracks[trackIndex].solo = solo;
+        if (pimpl->tracks[trackIndex].solo != solo) {
+            pimpl->tracks[trackIndex].solo = solo;
+            ++pimpl->revision;
+        }
     }
     emit trackSoloChanged(trackIndex, solo);
 }
@@ -881,8 +927,11 @@ bool AudacityIntegration::isTrackSolo(int trackIndex) const
 void AudacityIntegration::setTrackMonitor(int trackIndex, int mode)
 {
     QMutexLocker locker(&pimpl->mutex);
-    if (trackIndex >= 0 && trackIndex < pimpl->tracks.size())
-        pimpl->tracks[trackIndex].monitorMode = qBound(0, mode, 2);
+    mode = qBound(0, mode, 2);
+    if (trackIndex >= 0 && trackIndex < pimpl->tracks.size() && pimpl->tracks[trackIndex].monitorMode != mode) {
+        pimpl->tracks[trackIndex].monitorMode = mode;
+        ++pimpl->revision;
+    }
 }
 
 int AudacityIntegration::trackMonitor(int trackIndex) const
@@ -895,8 +944,11 @@ int AudacityIntegration::trackMonitor(int trackIndex) const
 void AudacityIntegration::setTrackVolume(int trackIndex, float volume)
 {
     QMutexLocker locker(&pimpl->mutex);
-    if (trackIndex >= 0 && trackIndex < pimpl->tracks.size())
-        pimpl->tracks[trackIndex].volume = qBound(0.0f, volume, 2.0f);
+    volume = qBound(0.0f, volume, 2.0f);
+    if (trackIndex >= 0 && trackIndex < pimpl->tracks.size() && pimpl->tracks[trackIndex].volume != volume) {
+        pimpl->tracks[trackIndex].volume = volume;
+        ++pimpl->revision;
+    }
 }
 
 float AudacityIntegration::trackVolume(int trackIndex) const
@@ -909,8 +961,11 @@ float AudacityIntegration::trackVolume(int trackIndex) const
 void AudacityIntegration::setTrackPan(int trackIndex, float pan)
 {
     QMutexLocker locker(&pimpl->mutex);
-    if (trackIndex >= 0 && trackIndex < pimpl->tracks.size())
-        pimpl->tracks[trackIndex].pan = qBound(-1.0f, pan, 1.0f);
+    pan = qBound(-1.0f, pan, 1.0f);
+    if (trackIndex >= 0 && trackIndex < pimpl->tracks.size() && pimpl->tracks[trackIndex].pan != pan) {
+        pimpl->tracks[trackIndex].pan = pan;
+        ++pimpl->revision;
+    }
 }
 
 float AudacityIntegration::trackPan(int trackIndex) const
@@ -1128,6 +1183,7 @@ bool AudacityIntegration::undo()
         UndoSnapshot prev = std::move(pimpl->undoStack.last());
         pimpl->undoStack.removeLast();
         pimpl->tracks = std::move(prev.tracks);
+        ++pimpl->revision;
         pimpl->projectDuration = prev.duration;
         count = pimpl->tracks.size();
     }
@@ -1150,6 +1206,7 @@ bool AudacityIntegration::redo()
         UndoSnapshot next = std::move(pimpl->redoStack.last());
         pimpl->redoStack.removeLast();
         pimpl->tracks = std::move(next.tracks);
+        ++pimpl->revision;
         pimpl->projectDuration = next.duration;
         count = pimpl->tracks.size();
     }
@@ -1318,7 +1375,10 @@ void AudacityIntegration::setupMixcastRecording()
         if (anyAudio || !pimpl->projectPath.isEmpty())
             return;
 
+        const bool wasClean = pimpl->revision == pimpl->savedRevision;
         pimpl->tracks.clear();
+        ++pimpl->revision;
+        if (wasClean) pimpl->savedRevision = pimpl->revision;
         for (int i = 0; i < trackNames.size(); ++i) {
             RecTrack track;
             track.name = trackNames[i];
@@ -1390,6 +1450,7 @@ void AudacityIntegration::processAudio(const float* input, int inChannels, float
 
     // 1. Capture incoming audio into armed tracks if recording
     if (pimpl->recording) {
+        ++pimpl->revision;
         size_t writeStart = pimpl->playheadFrame;
         size_t neededSamples = (writeStart + static_cast<size_t>(frames)) * 2;
         for (int ti = 0; ti < pimpl->tracks.size(); ++ti) {

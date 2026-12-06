@@ -31,7 +31,8 @@ public:
     // Public project/transport actions (shared with MainWindow)
     void newProject();
     void openProjectDialog();
-    void saveProjectDialog(bool saveAs = false);
+    bool saveProjectDialog(bool saveAs = false);
+    bool confirmProjectChange();
     void importAudioDialog();
     void exportAudioDialog();
     void togglePlay();

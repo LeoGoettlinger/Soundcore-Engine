@@ -333,6 +333,10 @@ void MainWindow::closeEvent(QCloseEvent* event)
         m_audacityIntegration->stopRecording();
     }
 
+    if (m_recordWidget && !m_recordWidget->confirmProjectChange()) {
+        event->ignore();
+        return;
+    }
     saveSettings();
     event->accept();
 }

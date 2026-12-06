@@ -23,6 +23,7 @@ public:
     bool openProject(const QString& filePath);
     bool saveProject(const QString& filePath = QString());
     QString currentProjectPath() const;
+    bool isProjectModified() const;
     int projectSampleRate() const;
 
     // Track management

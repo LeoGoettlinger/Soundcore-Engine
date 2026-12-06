@@ -479,7 +479,7 @@ void RecordModeWidget::refreshSelectedTrackWaveform()
 
 void RecordModeWidget::newProject()
 {
-    if (m_audacity) {
+    if (m_audacity && confirmProjectChange()) {
         const int rate = m_audioEngine ? static_cast<int>(m_audioEngine->sampleRate()) : 48000;
         m_audacity->createProject(rate, 2);
         m_audacity->setupMixcastRecording();
@@ -492,26 +492,47 @@ void RecordModeWidget::openProjectDialog()
     QString file = QFileDialog::getOpenFileName(this, tr("Open Project"),
         QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation),
         tr("Soundcore Projects (*.sceproj *.aup3);;All Files (*)"));
-    if (!file.isEmpty() && m_audacity) {
+    if (!file.isEmpty() && m_audacity && confirmProjectChange()) {
         if (m_audacity->openProject(file)) {
             emit statusMessage(tr("Opened project: %1").arg(file));
         }
     }
 }
 
-void RecordModeWidget::saveProjectDialog(bool saveAs)
+bool RecordModeWidget::saveProjectDialog(bool saveAs)
 {
-    if (!m_audacity) return;
+    if (!m_audacity) return false;
     QString path = m_audacity->currentProjectPath();
     if (saveAs || path.isEmpty()) {
         path = QFileDialog::getSaveFileName(this, tr("Save Project"),
             QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation) + "/project.sceproj",
             tr("Soundcore Project (*.sceproj)"));
-        if (path.isEmpty()) return;
+        if (path.isEmpty()) return false;
     }
-    if (m_audacity->saveProject(path)) {
-        emit statusMessage(tr("Saved project: %1").arg(path));
+    if (!m_audacity->saveProject(path)) return false;
+    emit statusMessage(tr("Saved project: %1").arg(path));
+    return true;
+}
+
+bool RecordModeWidget::confirmProjectChange()
+{
+    if (!m_audacity || !m_audacity->isProjectModified()) return true;
+    const auto choice = QMessageBox::warning(this, tr("Unsaved recording project"),
+        tr("Save changes to the recording project before continuing?"),
+        QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel, QMessageBox::Save);
+    if (choice == QMessageBox::Cancel) return false;
+    if (choice == QMessageBox::Discard) return true;
+    if (choice != QMessageBox::Save) return false;
+
+    // Freeze capture before taking the final snapshot. Otherwise another audio
+    // callback can modify the project while the database is being written.
+    if (m_audacity->isRecording()) m_audacity->stopRecording();
+    if (!saveProjectDialog(false)) return false;
+    if (m_audacity->isProjectModified()) {
+        emit statusMessage(tr("Project changed while saving; save it again before continuing."));
+        return false;
     }
+    return true;
 }
 
 void RecordModeWidget::importAudioDialog()
