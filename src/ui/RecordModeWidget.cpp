@@ -11,9 +11,11 @@
 #include <QMessageBox>
 #include <QProgressBar>
 #include <QScrollArea>
+#include <QSignalBlocker>
 #include <QStandardPaths>
 #include <QStyle>
 #include <QDebug>
+#include <algorithm>
 #include <cmath>
 
 RecordModeWidget::RecordModeWidget(AudacityIntegration* audacity, QWidget* parent)
@@ -38,28 +40,11 @@ RecordModeWidget::RecordModeWidget(AudacityIntegration* audacity, QWidget* paren
                     .arg(secs, 4, 'f', 1, QChar('0')));
             }
         });
-        connect(m_audacity, &AudacityIntegration::projectCreated, this, [this](const QString&) {
-            int count = m_audacity->trackCount();
-            createTrack(count);
-            for (int i = 0; i < count; ++i) {
-                QString name = m_audacity->trackName(i);
-                bool armed = m_audacity->isTrackArmed(i);
-                if (i < m_trackModel->rowCount()) {
-                    m_trackModel->item(i, 0)->setText(name);
-                    m_trackModel->item(i, 2)->setText(armed ? tr("Armed") : tr("Ready"));
-                }
-                if (i < m_trackArms.size()) {
-                    m_trackArms[i]->blockSignals(true);
-                    m_trackArms[i]->setChecked(armed);
-                    m_trackArms[i]->blockSignals(false);
-                }
-                if (m_trackHeader) {
-                    m_trackHeader->setTrackName(i, name);
-                    m_trackHeader->setTrackArmed(i, armed);
-                }
-            }
-            refreshSelectedTrackWaveform();
-        });
+        connect(m_audacity, &AudacityIntegration::projectCreated, this, &RecordModeWidget::refreshTrackState);
+        connect(m_audacity, &AudacityIntegration::projectOpened, this, &RecordModeWidget::refreshTrackState);
+        connect(m_audacity, &AudacityIntegration::trackAdded, this, &RecordModeWidget::refreshTrackState);
+        connect(m_audacity, &AudacityIntegration::trackRemoved, this, &RecordModeWidget::refreshTrackState);
+        refreshTrackState();
         connect(m_audacity, &AudacityIntegration::trackWaveformChanged, this, [this](int track) {
             if (track == m_selectedTrack) refreshSelectedTrackWaveform();
             if (track >= 0 && track < m_trackModel->rowCount()) {
@@ -187,7 +172,6 @@ void RecordModeWidget::setupTransport()
     addActionBtn(tr("Export..."), &RecordModeWidget::exportAudioDialog);
     addActionBtn(tr("+ Track"), [this]() {
         if (m_audacity) m_audacity->addTrack(2);
-        createTrack(m_trackCount + 1);
     });
     addActionBtn(tr("Undo"), [this]() { if (m_audacity) m_audacity->undo(); });
     addActionBtn(tr("Redo"), [this]() { if (m_audacity) m_audacity->redo(); });
@@ -285,6 +269,7 @@ void RecordModeWidget::setupMixer()
 
     for (int i = 0; i < 14; ++i) {
         auto* strip = new QWidget();
+        m_trackStrips.append(strip);
         strip->setFixedWidth(92);
         strip->setStyleSheet("background: #252525; border: 1px solid #333; border-radius: 3px;");
         auto* vLayout = new QVBoxLayout(strip);
@@ -367,6 +352,7 @@ void RecordModeWidget::setupMixer()
         vLayout->addWidget(monitorCombo);
 
         QLabel* nameLabel = new QLabel(QString("Track %1").arg(i + 1));
+        m_trackNames.append(nameLabel);
         nameLabel->setAlignment(Qt::AlignCenter);
         nameLabel->setStyleSheet("font-size: 10px; color: #aaa;");
         vLayout->addWidget(nameLabel);
@@ -444,6 +430,46 @@ void RecordModeWidget::createTrack(int trackCount)
     }
 }
 
+void RecordModeWidget::refreshTrackState()
+{
+    if (!m_audacity) return;
+    const int count = m_audacity->trackCount();
+    createTrack(count);
+    m_selectedTrack = count > 0 ? std::clamp(m_selectedTrack, 0, count - 1) : 0;
+    for (int i = 0; i < m_trackStrips.size(); ++i) {
+        const bool exists = i < count;
+        m_trackStrips[i]->setEnabled(exists);
+        if (!exists) continue;
+        const QSignalBlocker armBlocker(m_trackArms[i]);
+        const QSignalBlocker muteBlocker(m_trackMutes[i]);
+        const QSignalBlocker soloBlocker(m_trackSolos[i]);
+        const QSignalBlocker inputBlocker(m_trackInputs[i]);
+        const QSignalBlocker monitorBlocker(m_trackMonitors[i]);
+        const QSignalBlocker faderBlocker(m_trackFaders[i]);
+        const float volume = m_audacity->trackVolume(i);
+        m_trackNames[i]->setText(m_audacity->trackName(i));
+        m_trackArms[i]->setChecked(m_audacity->isTrackArmed(i));
+        m_trackMutes[i]->setChecked(m_audacity->isTrackMuted(i));
+        m_trackSolos[i]->setChecked(m_audacity->isTrackSolo(i));
+        m_trackInputs[i]->setCurrentIndex(m_audacity->trackInputChannel(i));
+        m_trackMonitors[i]->setCurrentIndex(m_audacity->trackMonitor(i));
+        m_trackFaders[i]->setValue(volume > 0 ? qRound(20.0 * std::log10(volume)) : -60);
+    }
+    for (int i = 0; i < count; ++i) {
+        const QString name = m_audacity->trackName(i);
+        const bool armed = m_audacity->isTrackArmed(i);
+        m_trackModel->item(i, 0)->setText(name);
+        m_trackModel->item(i, 1)->setText(QString("%1 s").arg(m_audacity->duration(), 0, 'f', 1));
+        m_trackModel->item(i, 2)->setText(armed ? tr("Armed") : tr("Ready"));
+        m_trackHeader->setTrackName(i, name);
+        m_trackHeader->setTrackArmed(i, armed);
+        m_trackHeader->setTrackMuted(i, m_audacity->isTrackMuted(i));
+        m_trackHeader->setTrackSolo(i, m_audacity->isTrackSolo(i));
+        m_trackHeader->setTrackMonitor(i, m_audacity->trackMonitor(i));
+    }
+    refreshSelectedTrackWaveform();
+}
+
 void RecordModeWidget::refreshSelectedTrackWaveform()
 {
     if (!m_audacity || !m_mainWaveform) return;
@@ -454,7 +480,8 @@ void RecordModeWidget::refreshSelectedTrackWaveform()
 void RecordModeWidget::newProject()
 {
     if (m_audacity) {
-        m_audacity->createProject(48000, 2);
+        const int rate = m_audioEngine ? static_cast<int>(m_audioEngine->sampleRate()) : 48000;
+        m_audacity->createProject(rate, 2);
         m_audacity->setupMixcastRecording();
         refreshSelectedTrackWaveform();
     }
@@ -467,8 +494,6 @@ void RecordModeWidget::openProjectDialog()
         tr("Soundcore Projects (*.sceproj *.aup3);;All Files (*)"));
     if (!file.isEmpty() && m_audacity) {
         if (m_audacity->openProject(file)) {
-            createTrack(m_audacity->trackCount());
-            refreshSelectedTrackWaveform();
             emit statusMessage(tr("Opened project: %1").arg(file));
         }
     }
@@ -541,7 +566,10 @@ void RecordModeWidget::onRecordClicked()
         if (!anyArmed && !m_trackArms.isEmpty()) {
             m_trackArms[0]->setChecked(true);
         }
-        if (m_audacity) m_audacity->startRecording();
+        if (!m_audacity || !m_audacity->startRecording()) {
+            if (m_recordButton) m_recordButton->setChecked(false);
+            return;
+        }
         m_recording = true;
         m_playing = true;
         m_meterTimer->start();

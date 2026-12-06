@@ -87,6 +87,9 @@ MainWindow::MainWindow(QWidget* parent)
 
     onAudioSettingsChanged();
     m_audioEngine->initialize();
+    // Initialize the recording template once, not on every mode switch.
+    m_audacityIntegration->createProject(static_cast<int>(m_audioEngine->sampleRate()), 2);
+    m_audacityIntegration->setupMixcastRecording();
 
     QTimer* statusTimer = new QTimer(this);
     connect(statusTimer, &QTimer::timeout, this, [this]() {
@@ -337,6 +340,8 @@ void MainWindow::closeEvent(QCloseEvent* event)
 void MainWindow::onModeChanged(int index)
 {
     if (index == 0) {
+        if (m_currentMode == AppMode::Recording && m_recordWidget)
+            m_recordWidget->stopTransport();
         m_audioEngine->setMode(AudioEngine::Mode::DJ);
         m_currentMode = AppMode::DJ;
         m_statusLabel->setText(tr("DJ Mode"));
@@ -344,7 +349,6 @@ void MainWindow::onModeChanged(int index)
         m_audioEngine->setMode(AudioEngine::Mode::Recording);
         m_currentMode = AppMode::Recording;
         m_statusLabel->setText(tr("Recording Mode"));
-        m_audacityIntegration->setupMixcastRecording();
     }
 
     m_stackedWidget->setCurrentIndex(index);

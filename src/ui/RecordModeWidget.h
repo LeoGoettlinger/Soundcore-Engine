@@ -63,6 +63,7 @@ private:
     void setupMixer();
     void setupTransport();
     void createTrack(int trackCount = 14);
+    void refreshTrackState();
 
     AudacityIntegration* m_audacity = nullptr;
     class AudioEngine* m_audioEngine = nullptr;
@@ -75,6 +76,8 @@ private:
     EffectsRackWidget* m_effectsRack = nullptr;
 
     QWidget* m_mixerArea = nullptr;
+    QVector<QWidget*> m_trackStrips;
+    QVector<QLabel*> m_trackNames;
     QVector<QSlider*> m_trackFaders;
     QVector<QProgressBar*> m_trackMeters;
     QVector<QPushButton*> m_trackMutes;

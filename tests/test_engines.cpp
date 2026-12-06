@@ -22,6 +22,9 @@
 #include "streaming/spotify/SpotifyManager.h"
 #include "streaming/tidal/TidalManager.h"
 #include "ui/StreamingBrowser.h"
+#include "ui/MainWindow.h"
+#include "ui/RecordModeWidget.h"
+#include "ui/TrackHeaderWidget.h"
 
 class DelayedTokenReply : public QNetworkReply
 {
@@ -76,6 +79,8 @@ private slots:
     void testAudacityRecordingAndSqliteRoundTrip();
     void testProjectSafety();
     void testRecordingExportSampleRate();
+    void testRecordingInputSafety();
+    void testRecordingModeAndProjectUi();
     void testStreamingPkceAndParsing();
     void testOAuthCallbackValidation();
     void testLogoutIgnoresLateTokenRefresh();
@@ -284,6 +289,110 @@ void SoundcoreTests::testAudacityRecordingAndSqliteRoundTrip()
 
     rec2.shutdown();
     rec.shutdown();
+}
+
+void SoundcoreTests::testRecordingInputSafety()
+{
+    AudacityIntegration rec;
+    QVERIFY(rec.initialize());
+    QVERIFY(rec.createProject(48000, 2));
+    QSignalSpy errors(&rec, &AudacityIntegration::errorOccurred);
+    QSignalSpy stopped(&rec, &AudacityIntegration::recordingStopped);
+    auto input = makeSineStereo(48000, 0.05, 330.0);
+    std::vector<float> out(input.size());
+    QVERIFY(rec.startRecording());
+    rec.processAudio(input.data(), 2, out.data(), 2, static_cast<int>(input.size() / 2), 48000);
+    rec.stopRecording();
+    const auto original = rec.getWaveformData(0, 0, 200);
+    QVERIFY(!original.isEmpty());
+    rec.setPosition(0);
+
+    QVERIFY(rec.startRecording());
+    rec.processAudio(nullptr, 0, out.data(), 2, 128, 48000);
+    QVERIFY(!rec.isRecording());
+    QTRY_COMPARE(errors.size(), 1);
+    QCOMPARE(rec.getWaveformData(0, 0, 200), original);
+    QVERIFY(errors.at(0).at(0).toString().contains("no audio input"));
+
+    rec.setTrackInputChannel(0, 1); // Stereo requires channels 1 and 2.
+    QVERIFY(rec.startRecording());
+    rec.processAudio(input.data(), 2, out.data(), 2, 128, 48000);
+    QVERIFY(!rec.isRecording());
+    QTRY_COMPARE(errors.size(), 2);
+    QCOMPARE(rec.getWaveformData(0, 0, 200), original);
+    QVERIFY(errors.at(1).at(0).toString().contains("unavailable input"));
+
+    rec.setTrackInputChannel(0, 0);
+    QVERIFY(rec.startRecording());
+    rec.processAudio(input.data(), 2, out.data(), 2, 128, 44100);
+    QVERIFY(!rec.isRecording());
+    QTRY_COMPARE(errors.size(), 3);
+    QCOMPARE(rec.getWaveformData(0, 0, 200), original);
+    QVERIFY(errors.at(2).at(0).toString().contains("does not match"));
+    QCOMPARE(stopped.size(), 4); // one normal stop and three rejected callbacks
+    rec.shutdown();
+}
+
+void SoundcoreTests::testRecordingModeAndProjectUi()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    MainWindow window;
+    auto* rec = window.findChild<AudacityIntegration*>();
+    auto* widget = window.findChild<RecordModeWidget*>();
+    QVERIFY(rec);
+    QVERIFY(widget);
+    QVERIFY(QMetaObject::invokeMethod(&window, "onModeChanged", Q_ARG(int, 1)));
+    QVERIFY(rec->createProject(48000, 2));
+    rec->setTrackName(0, "Keep This Track");
+    auto input = makeSineStereo(48000, 0.05, 330.0);
+    std::vector<float> out(input.size());
+    QVERIFY(rec->startRecording());
+    rec->processAudio(input.data(), 2, out.data(), 2, static_cast<int>(input.size() / 2), 48000);
+    QVERIFY(rec->isRecording());
+    const auto original = rec->getWaveformData(0, 0, 200);
+    QVERIFY(!original.isEmpty());
+    // Switching away stops capture. Returning must not reset the project.
+    QVERIFY(QMetaObject::invokeMethod(&window, "onModeChanged", Q_ARG(int, 0)));
+    QVERIFY(!rec->isRecording());
+    QVERIFY(QMetaObject::invokeMethod(&window, "onModeChanged", Q_ARG(int, 1)));
+    QCOMPARE(rec->trackCount(), 1);
+    QCOMPARE(rec->trackName(0), QString("Keep This Track"));
+    QCOMPARE(rec->getWaveformData(0, 0, 200), original);
+    rec->setupMixcastRecording();
+    QCOMPARE(rec->trackCount(), 1);
+    QCOMPARE(rec->getWaveformData(0, 0, 200), original);
+
+    rec->setTrackMute(0, true);
+    rec->setTrackArmed(0, false);
+    rec->setTrackVolume(0, 0.5f);
+    const QString path = dir.filePath("session.sceproj");
+    QVERIFY(rec->saveProject(path));
+    QVERIFY(rec->createProject(48000, 2));
+    QVERIFY(rec->startRecording());
+    // Opening replaces the active recording only after validation and stops it.
+    QVERIFY(rec->openProject(path));
+    QVERIFY(!rec->isRecording());
+    QCOMPARE(rec->trackName(0), QString("Keep This Track"));
+    QVERIFY(rec->isTrackMuted(0));
+    QVERIFY(!rec->isTrackArmed(0));
+    QVERIFY(std::abs(rec->trackVolume(0) - 0.5f) < 1e-5f);
+    auto* table = widget->findChild<QTableView*>();
+    QVERIFY(table);
+    QCOMPARE(table->model()->rowCount(), 1);
+    QCOMPARE(table->model()->index(0, 0).data().toString(), QString("Keep This Track"));
+    QCOMPARE(table->model()->index(0, 2).data().toString(), QString("Ready"));
+    auto* headers = widget->findChild<TrackHeaderWidget*>();
+    QVERIFY(headers);
+    const auto buttons = headers->findChildren<QPushButton*>();
+    bool muteChecked = false;
+    bool armChecked = true;
+    for (auto* button : buttons) {
+        if (button->text() == "M") muteChecked = button->isChecked();
+        if (button->text() == QString::fromUtf8("●")) armChecked = button->isChecked();
+    }
+    QVERIFY(muteChecked);
+    QVERIFY(!armChecked);
 }
 
 void SoundcoreTests::testRecordingExportSampleRate()

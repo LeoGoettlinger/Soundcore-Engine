@@ -190,6 +190,7 @@ struct AudacityIntegration::Impl {
 
     bool recording = false;
     bool playing = false;
+    quint64 transportVersion = 0;
     size_t playheadFrame = 0;
     double projectDuration = 0.0;
     float masterVolume = 1.0f;
@@ -387,6 +388,9 @@ void AudacityIntegration::shutdown()
 
 bool AudacityIntegration::createProject(int sampleRate, int channels)
 {
+    // Finish the previous transport before replacing its tracks.
+    stopRecording();
+    stop();
     {
         QMutexLocker locker(&pimpl->mutex);
         pimpl->sampleRate = sampleRate > 0 ? sampleRate : 48000;
@@ -475,6 +479,9 @@ bool AudacityIntegration::openProject(const QString& filePath)
         return false;
     }
 
+    // Only stop the current session after the new file has been validated.
+    stopRecording();
+    stop();
     {
         QMutexLocker locker(&pimpl->mutex);
         pimpl->sampleRate = sr > 0 ? sr : 48000;
@@ -679,6 +686,7 @@ bool AudacityIntegration::startRecording()
             }
         }
         pimpl->pushUndo();
+        ++pimpl->transportVersion;
         pimpl->recording = true;
         pimpl->playing = true;
     }
@@ -698,6 +706,7 @@ void AudacityIntegration::stopRecording()
         if (!pimpl->recording)
             return;
         wasRecording = true;
+        ++pimpl->transportVersion;
         pimpl->recording = false;
         pimpl->playing = false;
         for (int i = 0; i < pimpl->tracks.size(); ++i) {
@@ -718,6 +727,7 @@ void AudacityIntegration::pauseRecording()
     {
         QMutexLocker locker(&pimpl->mutex);
         if (pimpl->recording) {
+            ++pimpl->transportVersion;
             pimpl->recording = false;
             pimpl->playing = false;
             changed = true;
@@ -760,6 +770,7 @@ void AudacityIntegration::play()
             if (pimpl->playheadFrame >= maxFrames) {
                 pimpl->playheadFrame = 0;
             }
+            ++pimpl->transportVersion;
             pimpl->playing = true;
             started = true;
         }
@@ -773,6 +784,7 @@ void AudacityIntegration::pause()
     {
         QMutexLocker locker(&pimpl->mutex);
         if (pimpl->playing) {
+            ++pimpl->transportVersion;
             pimpl->playing = false;
             stopped = true;
         }
@@ -788,6 +800,7 @@ void AudacityIntegration::stop()
         QMutexLocker locker(&pimpl->mutex);
         wasActive = pimpl->playing || pimpl->recording;
         wasRec = pimpl->recording;
+        ++pimpl->transportVersion;
         pimpl->playing = false;
         pimpl->recording = false;
         pimpl->playheadFrame = 0;
@@ -1302,7 +1315,7 @@ void AudacityIntegration::setupMixcastRecording()
                 break;
             }
         }
-        if (anyAudio && pimpl->tracks.size() == 14)
+        if (anyAudio || !pimpl->projectPath.isEmpty())
             return;
 
         pimpl->tracks.clear();
@@ -1323,13 +1336,57 @@ void AudacityIntegration::setupMixcastRecording()
 
 void AudacityIntegration::processAudio(const float* input, int inChannels, float* output, int outChannels, int frames, double sampleRate)
 {
-    Q_UNUSED(sampleRate);
     if (frames <= 0)
         return;
 
     QMutexLocker locker(&pimpl->mutex);
     if (!pimpl->playing && !pimpl->recording)
         return;
+
+    QString problem;
+    if (!std::isfinite(sampleRate) || std::abs(sampleRate - pimpl->sampleRate) > 0.5) {
+        problem = tr("Recording project rate (%1 Hz) does not match the audio device rate (%2 Hz). Change the audio device rate before continuing.")
+                      .arg(pimpl->sampleRate).arg(sampleRate);
+    } else if (pimpl->recording) {
+        if (!input || inChannels <= 0) {
+            problem = tr("Recording stopped: no audio input is available.");
+        } else {
+            for (int i = 0; i < pimpl->tracks.size(); ++i) {
+                const auto& track = pimpl->tracks[i];
+                if (track.armed && (track.inputChannel < 0 || track.inputChannel >= inChannels ||
+                    (track.channels == 2 && track.inputChannel + 1 >= inChannels))) {
+                    problem = tr("Recording stopped: track %1 requires an unavailable input channel.").arg(i + 1);
+                    break;
+                }
+            }
+        }
+    }
+    if (!problem.isEmpty()) {
+        const bool wasRecording = pimpl->recording;
+        QVector<int> armed;
+        if (wasRecording) {
+            for (int i = 0; i < pimpl->tracks.size(); ++i)
+                if (pimpl->tracks[i].armed) armed.append(i);
+            pimpl->recomputeDuration();
+        }
+        pimpl->recording = false;
+        pimpl->playing = false;
+        const quint64 version = ++pimpl->transportVersion;
+        locker.unlock();
+        // This callback may run on PortAudio's thread; notify the UI on the
+        // object's thread and discard stale notifications after a restart.
+        QMetaObject::invokeMethod(this, [this, problem, armed, wasRecording, version]() {
+            {
+                QMutexLocker guard(&pimpl->mutex);
+                if (version != pimpl->transportVersion) return;
+            }
+            for (int i : armed) emit trackWaveformChanged(i);
+            if (wasRecording) emit recordingStopped();
+            emit playbackStopped();
+            emit errorOccurred(problem);
+        }, Qt::QueuedConnection);
+        return;
+    }
 
     // 1. Capture incoming audio into armed tracks if recording
     if (pimpl->recording) {
