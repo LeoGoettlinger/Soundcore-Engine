@@ -25,6 +25,7 @@ private slots:
     void testAudacityRecordingAndSqliteRoundTrip();
     void testStreamingPkceAndParsing();
     void testRingBufferLockFree();
+    void testSampleRateConverterBackpressure();
     void testMixcastProtocolAndSettings();
 };
 
@@ -38,6 +39,54 @@ static std::vector<float> makeSineStereo(int sampleRate, double seconds, double 
         buf[static_cast<size_t>(f) * 2 + 1] = s;
     }
     return buf;
+}
+
+void SoundcoreTests::testSampleRateConverterBackpressure()
+{
+    const auto input = makeSineStereo(44100, 0.5, 440.0);
+    const int inputFrames = static_cast<int>(input.size() / 2);
+    SampleRateConverter reference(44100, 48000, 2);
+    std::vector<float> expected(30000 * 2);
+    int expectedFrames = reference.process(input.data(), inputFrames, expected.data(), 30000);
+    expectedFrames += reference.flush(expected.data() + expectedFrames * 2, 30000 - expectedFrames);
+    QCOMPARE(expectedFrames, 24000);
+
+    SampleRateConverter constrained(44100, 48000, 2);
+    std::vector<float> actual;
+    float output[17 * 2];
+    for (int offset = 0; offset < inputFrames; offset += 731) {
+        const int count = std::min(731, inputFrames - offset);
+        int n = constrained.process(input.data() + offset * 2, count, output, 17);
+        actual.insert(actual.end(), output, output + n * 2);
+    }
+    QVERIFY(constrained.latencyFrames() > 0);
+    bool drained = false;
+    for (int i = 0; i < 3000; ++i) {
+        int n = constrained.flush(output, 17);
+        if (n == 0) {
+            drained = true;
+            break;
+        }
+        actual.insert(actual.end(), output, output + n * 2);
+    }
+    QVERIFY(drained);
+    QCOMPARE(actual.size(), static_cast<size_t>(expectedFrames * 2));
+    for (size_t i = 0; i < actual.size(); ++i)
+        QVERIFY(std::abs(actual[i] - expected[i]) < 1e-5f);
+    QCOMPARE(constrained.process(input.data(), 1, output, 17), 0);
+
+    // Reset discards both the queued input and the end-of-stream state.
+    constrained.reset();
+    std::vector<float> afterReset(30000 * 2);
+    int resetFrames = constrained.process(input.data(), inputFrames, afterReset.data(), 30000);
+    resetFrames += constrained.flush(afterReset.data() + resetFrames * 2, 30000 - resetFrames);
+    QCOMPARE(resetFrames, expectedFrames);
+    for (int i = 0; i < resetFrames * 2; ++i)
+        QVERIFY(std::abs(afterReset[i] - expected[i]) < 1e-5f);
+
+    SampleRateConverter invalid(0, 48000, 2);
+    QCOMPARE(invalid.ratio(), 0.0);
+    QCOMPARE(invalid.process(input.data(), inputFrames, output, 17), 0);
 }
 
 void SoundcoreTests::testAudioEncodeDecodeRoundTrip()
