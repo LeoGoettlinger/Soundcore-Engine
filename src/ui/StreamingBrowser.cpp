@@ -7,6 +7,7 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QVBoxLayout>
+#include <QUuid>
 
 StreamingBrowser::StreamingBrowser(MixxxIntegration* mixxx, QWidget* parent)
     : QWidget(parent), m_mixxx(mixxx)
@@ -56,13 +57,12 @@ StreamingBrowser::StreamingBrowser(MixxxIntegration* mixxx, QWidget* parent)
             m_deviceCombo->addItem(tr("No active Spotify Connect device"), "");
         }
     });
-    connect(sp.playback(), &SpotifyPlayback::previewDownloaded, this, [this](const QString& path, const QString& title) {
-        int deck = m_pendingDeckByTitle.contains(title) ? m_pendingDeckByTitle.take(title) : m_pendingDeckLoad;
-        if (m_mixxx && m_mixxx->loadTrack(deck, path)) {
-            m_mixxx->play(deck);
-            emit statusMessage(tr("Loaded Spotify preview '%1' to Deck %2").arg(title).arg(deck));
-        }
+    connect(sp.playback(), &SpotifyPlayback::previewDownloaded, this,
+            [this](const QString& path, const QString& title, const QString& requestId) {
+        finishDeckRequest(path, title, requestId, "Spotify preview");
     });
+    connect(sp.playback(), &SpotifyPlayback::previewDownloadFailed,
+            this, &StreamingBrowser::forgetDeckRequest);
     connect(sp.playback(), &SpotifyPlayback::errorOccurred, this, [this](const QString& err) {
         emit statusMessage(err);
     });
@@ -94,13 +94,11 @@ StreamingBrowser::StreamingBrowser(MixxxIntegration* mixxx, QWidget* parent)
         }
         emit statusMessage(tr("Tidal: %1 tracks found").arg(tracks.size()));
     });
-    connect(&td, &TidalManager::streamReady, this, [this](const QString& path, const QString& title) {
-        int deck = m_pendingDeckByTitle.contains(title) ? m_pendingDeckByTitle.take(title) : m_pendingDeckLoad;
-        if (m_mixxx && m_mixxx->loadTrack(deck, path)) {
-            m_mixxx->play(deck);
-            emit statusMessage(tr("Loaded Tidal '%1' to Deck %2").arg(title).arg(deck));
-        }
+    connect(&td, &TidalManager::streamReady, this,
+            [this](const QString& path, const QString& title, const QString& requestId) {
+        finishDeckRequest(path, title, requestId, "Tidal");
     });
+    connect(&td, &TidalManager::streamFailed, this, &StreamingBrowser::forgetDeckRequest);
     connect(&td, &TidalManager::errorOccurred, this, [this](const QString& err) {
         emit statusMessage(tr("Tidal error: %1").arg(err));
     });
@@ -182,6 +180,7 @@ void StreamingBrowser::setupUi()
     connect(m_resultsTable, &QTableView::customContextMenuRequested, this, [this](const QPoint& pos) {
         QModelIndex idx = m_resultsTable->indexAt(pos);
         if (!idx.isValid()) return;
+        m_resultsTable->selectRow(idx.row());
         QMenu menu(this);
         for (int d = 1; d <= 4; ++d) {
             menu.addAction(tr("Load / Preview on Deck %1").arg(d), this, [this, d]() {
@@ -252,8 +251,10 @@ void StreamingBrowser::onSearchClicked()
     }
 }
 
-void StreamingBrowser::onResultDoubleClicked(const QModelIndex&)
+void StreamingBrowser::onResultDoubleClicked(const QModelIndex& index)
 {
+    if (!index.isValid()) return;
+    m_resultsTable->selectRow(index.row());
     loadSelectedRowToDeck(m_nextAutoDeck);
     m_nextAutoDeck = (m_nextAutoDeck % 4) + 1;
 }
@@ -263,21 +264,53 @@ void StreamingBrowser::loadSelectedRowToDeck(int deck)
     QModelIndexList sel = m_resultsTable->selectionModel()->selectedRows();
     if (sel.isEmpty()) return;
 
-    m_pendingDeckLoad = deck;
     QModelIndex idx = sel.first();
     QString service = idx.data(Qt::UserRole).toString();
     QString idOrUri = idx.data(Qt::UserRole + 1).toString();
     QString previewUrl = idx.data(Qt::UserRole + 2).toString();
     QString title = idx.data(Qt::UserRole + 3).toString();
-    m_pendingDeckByTitle.insert(title, deck);
 
-    if (service == "spotify") {
-        if (!previewUrl.isEmpty()) {
-            SpotifyManager::instance().playback()->playPreviewUrl(previewUrl, title);
-        } else {
-            SpotifyManager::instance().playback()->play(idOrUri);
-        }
-    } else if (service == "tidal") {
-        TidalManager::instance().play(idOrUri, title);
+    // Supersede earlier requests for the same deck, including when the new
+    // selection is Spotify Connect rather than a downloadable preview.
+    m_pendingRequests.remove(deck);
+    if (service == "spotify" && previewUrl.isEmpty()) {
+        SpotifyManager::instance().playback()->play(idOrUri);
+        emit statusMessage(tr("No preview available; playing via Spotify Connect, not Deck %1").arg(deck));
+        return;
+    }
+    if (service != "spotify" && service != "tidal") return;
+
+    const QString requestId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    m_pendingRequests.insert(deck, requestId);
+    if (service == "spotify")
+        SpotifyManager::instance().playback()->playPreviewUrl(previewUrl, title, requestId);
+    else
+        TidalManager::instance().play(idOrUri, title, requestId);
+}
+
+void StreamingBrowser::finishDeckRequest(const QString& path, const QString& title,
+                                         const QString& requestId, const QString& service)
+{
+    if (requestId.isEmpty()) return;
+    auto it = m_pendingRequests.begin();
+    while (it != m_pendingRequests.end() && it.value() != requestId) ++it;
+    if (it == m_pendingRequests.end()) return;
+    const int deck = it.key();
+    m_pendingRequests.erase(it);
+    if (m_mixxx && m_mixxx->loadTrack(deck, path)) {
+        m_mixxx->play(deck);
+        emit statusMessage(tr("Loaded %1 '%2' to Deck %3").arg(service, title).arg(deck));
+    } else {
+        emit statusMessage(tr("Could not load %1 '%2' to Deck %3").arg(service, title).arg(deck));
+    }
+}
+
+void StreamingBrowser::forgetDeckRequest(const QString& requestId)
+{
+    if (requestId.isEmpty()) return;
+    auto it = m_pendingRequests.begin();
+    while (it != m_pendingRequests.end()) {
+        if (it.value() == requestId) it = m_pendingRequests.erase(it);
+        else ++it;
     }
 }

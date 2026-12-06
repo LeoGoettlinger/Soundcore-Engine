@@ -1,5 +1,8 @@
 #include <QtTest/QtTest>
 #include <QTemporaryDir>
+#include <QTcpServer>
+#include <QTcpSocket>
+#include <QTableView>
 #include <cmath>
 #include <vector>
 
@@ -14,6 +17,7 @@
 #include "recording/AudacityIntegration.h"
 #include "streaming/spotify/SpotifyManager.h"
 #include "streaming/tidal/TidalManager.h"
+#include "ui/StreamingBrowser.h"
 
 class SoundcoreTests : public QObject
 {
@@ -24,6 +28,7 @@ private slots:
     void testMixxxDjEngine();
     void testAudacityRecordingAndSqliteRoundTrip();
     void testStreamingPkceAndParsing();
+    void testStreamingDeckRequestCorrelation();
     void testRingBufferLockFree();
     void testSampleRateConverterBackpressure();
     void testMixcastProtocolAndSettings();
@@ -228,6 +233,94 @@ void SoundcoreTests::testAudacityRecordingAndSqliteRoundTrip()
 
     rec2.shutdown();
     rec.shutdown();
+}
+
+void SoundcoreTests::testStreamingDeckRequestCorrelation()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString wavPath = dir.filePath("preview.wav");
+    QVERIFY(AudioEncoder::encodeBuffer(wavPath, "WAV", makeSineStereo(48000, 0.1, 440), 48000, 2, 16));
+    QFile wav(wavPath);
+    QVERIFY(wav.open(QIODevice::ReadOnly));
+    const QByteArray body = wav.readAll();
+
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+    QHash<QByteArray, QTcpSocket*> requests;
+    connect(&server, &QTcpServer::newConnection, &server, [&]() {
+        while (server.hasPendingConnections()) {
+            QTcpSocket* socket = server.nextPendingConnection();
+            connect(socket, &QTcpSocket::readyRead, socket, [socket, &requests]() {
+                QByteArray data = socket->property("requestData").toByteArray() + socket->readAll();
+                socket->setProperty("requestData", data);
+                if (data.contains("\r\n\r\n")) {
+                    const auto parts = data.left(data.indexOf("\r\n")).split(' ');
+                    if (parts.size() >= 2) requests.insert(parts[1], socket);
+                }
+            });
+        }
+    });
+
+    MixxxIntegration dj;
+    QVERIFY(dj.initialize());
+    StreamingBrowser browser(&dj);
+    auto* table = browser.findChild<QTableView*>();
+    QVERIFY(table);
+    QVector<SpotifySearch::Track> tracks;
+    for (int i = 0; i < 5; ++i) {
+        SpotifySearch::Track t;
+        t.name = "Same title";
+        t.artist = QString("Artist %1").arg(i);
+        t.uri = QString("spotify:track:%1").arg(i);
+        t.previewUrl = QString("http://127.0.0.1:%1/%2").arg(server.serverPort()).arg(i);
+        tracks.append(t);
+    }
+    auto* playback = SpotifyManager::instance().playback();
+    QSignalSpy downloaded(playback, &SpotifyPlayback::previewDownloaded);
+    QSignalSpy failed(playback, &SpotifyPlayback::previewDownloadFailed);
+    SpotifyManager::instance().search()->searchResults(tracks);
+    QCOMPARE(table->model()->rowCount(), 5);
+    for (int i = 0; i < 5; ++i) {
+        QModelIndex index = table->model()->index(i, 0);
+        QVERIFY(QMetaObject::invokeMethod(&browser, "onResultDoubleClicked", Qt::DirectConnection,
+                                          Q_ARG(QModelIndex, index)));
+    }
+    QTRY_COMPARE_WITH_TIMEOUT(requests.size(), 5, 10000);
+    auto respond = [&](const QByteArray& path, bool success) {
+        QTcpSocket* socket = requests.value(path);
+        if (success) {
+            socket->write("HTTP/1.1 200 OK\r\nContent-Length: " + QByteArray::number(body.size()) +
+                          "\r\nConnection: close\r\n\r\n" + body);
+        } else {
+            socket->write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+        socket->disconnectFromHost();
+    };
+    // The second request must load deck 2 even though its title matches deck 1.
+    respond("/1", true);
+    QTRY_COMPARE_WITH_TIMEOUT(downloaded.size(), 1, 10000);
+    QCOMPARE(dj.trackPath(2), downloaded.at(0).at(0).toString());
+    // A newer request for deck 1 wins even if the earlier request finishes last.
+    respond("/4", true);
+    QTRY_COMPARE_WITH_TIMEOUT(downloaded.size(), 2, 10000);
+    const QString newestPath = downloaded.at(1).at(0).toString();
+    QCOMPARE(dj.trackPath(1), newestPath);
+    respond("/0", true);
+    QTRY_COMPARE_WITH_TIMEOUT(downloaded.size(), 3, 10000);
+    QCOMPARE(dj.trackPath(1), newestPath);
+    QVERIFY(downloaded.at(2).at(0).toString() != newestPath);
+
+    // A failed request is forgotten and cannot subsequently load a deck.
+    respond("/2", false);
+    QTRY_COMPARE_WITH_TIMEOUT(failed.size(), 1, 10000);
+    playback->previewDownloaded(wavPath, "Same title", failed.at(0).at(0).toString());
+    QVERIFY(!dj.isDeckLoaded(3));
+    // A signal from outside this browser is not assigned to any deck.
+    playback->previewDownloaded(wavPath, "Same title", "unrelated-request");
+    QVERIFY(!dj.isDeckLoaded(4));
+    for (const auto& signal : downloaded) QFile::remove(signal.at(0).toString());
+    dj.shutdown();
 }
 
 void SoundcoreTests::testStreamingPkceAndParsing()

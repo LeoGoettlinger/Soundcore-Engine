@@ -11,6 +11,7 @@
 #include <QNetworkRequest>
 #include <QRandomGenerator>
 #include <QStandardPaths>
+#include <QTemporaryFile>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTimer>
@@ -526,27 +527,36 @@ void SpotifyPlayback::play(const QString& trackUri)
     });
 }
 
-void SpotifyPlayback::playPreviewUrl(const QString& previewUrl, const QString& title)
+void SpotifyPlayback::playPreviewUrl(const QString& previewUrl, const QString& title, const QString& requestId)
 {
     if (previewUrl.isEmpty()) {
         emit errorOccurred("This Spotify track does not provide a 30s preview URL. Use Spotify Connect playback.");
+        emit previewDownloadFailed(requestId);
         return;
     }
     QNetworkRequest req{QUrl(previewUrl)};
     QNetworkReply* reply = m_networkManager->get(req);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, title]() {
-        if (reply->error() == QNetworkReply::NoError) {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, title, requestId]() {
+        QString error;
+        if (reply->error() != QNetworkReply::NoError) {
+            error = "Preview download failed: " + reply->errorString();
+        } else {
             QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::TempLocation) + "/soundcore_cache";
             QDir().mkpath(cacheDir);
-            QString outPath = cacheDir + "/spotify_preview_" + QString::number(QDateTime::currentMSecsSinceEpoch()) + ".mp3";
-            QFile f(outPath);
-            if (f.open(QIODevice::WriteOnly)) {
-                f.write(reply->readAll());
-                f.close();
-                emit previewDownloaded(outPath, title);
+            QTemporaryFile file(cacheDir + "/spotify_preview_XXXXXX.mp3");
+            QByteArray data = reply->readAll();
+            if (!file.open() || file.write(data) != data.size() || !file.flush()) {
+                error = "Unable to save Spotify preview: " + file.errorString();
+            } else {
+                QString path = file.fileName();
+                file.setAutoRemove(false);
+                file.close();
+                emit previewDownloaded(path, title, requestId);
             }
-        } else {
-            emit errorOccurred("Preview download failed: " + reply->errorString());
+        }
+        if (!error.isEmpty()) {
+            emit errorOccurred(error);
+            emit previewDownloadFailed(requestId);
         }
         reply->deleteLater();
     });

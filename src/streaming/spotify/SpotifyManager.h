@@ -125,7 +125,8 @@ public:
     QVector<Device> devices() const { return m_devices; }
 
     void play(const QString& trackUri);
-    void playPreviewUrl(const QString& previewUrl, const QString& title = QString());
+    void playPreviewUrl(const QString& previewUrl, const QString& title = QString(),
+                        const QString& requestId = QString());
     void pause();
     void resume();
     void stop();

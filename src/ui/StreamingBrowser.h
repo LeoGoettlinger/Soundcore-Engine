@@ -44,7 +44,7 @@ private:
     QPushButton* m_searchBtn = nullptr;
     QTableView* m_resultsTable = nullptr;
     QStandardItemModel* m_model = nullptr;
-    int m_pendingDeckLoad = 1;
     int m_nextAutoDeck = 1;
-    QHash<QString, int> m_pendingDeckByTitle;
+    // One current request per deck; an older completion must not replace it.
+    QHash<int, QString> m_pendingRequests;
 };

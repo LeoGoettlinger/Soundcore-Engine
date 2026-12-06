@@ -10,6 +10,7 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QStandardPaths>
+#include <QTemporaryFile>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QUrlQuery>
@@ -414,10 +415,11 @@ void TidalManager::getTrack(const QString& trackId)
     });
 }
 
-void TidalManager::play(const QString& trackId, const QString& title)
+void TidalManager::play(const QString& trackId, const QString& title, const QString& requestId)
 {
     if (!isAuthenticated()) {
         emit errorOccurred("Not authenticated with Tidal");
+        emit streamFailed(requestId);
         return;
     }
 
@@ -433,9 +435,10 @@ void TidalManager::play(const QString& trackId, const QString& title)
     req.setRawHeader("Authorization", "Bearer " + m_accessToken.toUtf8());
 
     QNetworkReply* reply = m_networkManager->get(req);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, trackId, title]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, trackId, title, requestId]() {
         if (reply->error() != QNetworkReply::NoError) {
             emit errorOccurred("Tidal stream lookup failed: " + reply->errorString());
+            emit streamFailed(requestId);
             reply->deleteLater();
             return;
         }
@@ -445,25 +448,34 @@ void TidalManager::play(const QString& trackId, const QString& title)
         QJsonArray urls = manifest["urls"].toArray();
         if (urls.isEmpty()) {
             emit errorOccurred("No playable stream URL returned by Tidal for this track.");
+            emit streamFailed(requestId);
             reply->deleteLater();
             return;
         }
         QString streamUrl = urls.first().toString();
         QNetworkReply* dlReply = m_networkManager->get(QNetworkRequest(QUrl(streamUrl)));
-        connect(dlReply, &QNetworkReply::finished, this, [this, dlReply, trackId, title]() {
-            if (dlReply->error() == QNetworkReply::NoError) {
+        connect(dlReply, &QNetworkReply::finished, this, [this, dlReply, trackId, title, requestId]() {
+            QString error;
+            if (dlReply->error() != QNetworkReply::NoError) {
+                error = "Tidal audio download failed: " + dlReply->errorString();
+            } else {
                 QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::TempLocation) + "/soundcore_cache";
                 QDir().mkpath(cacheDir);
-                QString outPath = cacheDir + "/tidal_" + trackId + ".m4a";
-                QFile f(outPath);
-                if (f.open(QIODevice::WriteOnly)) {
-                    f.write(dlReply->readAll());
-                    f.close();
-                    emit streamReady(outPath, title);
+                QTemporaryFile file(cacheDir + "/tidal_XXXXXX.m4a");
+                QByteArray data = dlReply->readAll();
+                if (!file.open() || file.write(data) != data.size() || !file.flush()) {
+                    error = "Unable to save Tidal audio: " + file.errorString();
+                } else {
+                    QString path = file.fileName();
+                    file.setAutoRemove(false);
+                    file.close();
+                    emit streamReady(path, title, requestId);
                     emit playbackStarted(trackId);
                 }
-            } else {
-                emit errorOccurred("Tidal audio download failed: " + dlReply->errorString());
+            }
+            if (!error.isEmpty()) {
+                emit errorOccurred(error);
+                emit streamFailed(requestId);
             }
             dlReply->deleteLater();
         });

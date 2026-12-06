@@ -50,7 +50,8 @@ signals:
     void authenticationFailed(const QString& error);
     void searchResults(const QVector<Track>& tracks);
     void trackLoaded(const Track& track);
-    void streamReady(const QString& localAudioPath, const QString& title);
+    void streamReady(const QString& localAudioPath, const QString& title, const QString& requestId);
+    void streamFailed(const QString& requestId);
     void playbackStarted(const QString& trackId);
     void playbackPaused();
     void playbackStopped();

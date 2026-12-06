@@ -103,6 +103,7 @@ if(Qt6Test_FOUND)
         SoundcoreRecording
         SoundcoreHardware
         SoundcoreStreaming
+        SoundcoreUI
     )
     add_test(NAME SoundcoreTests COMMAND SoundcoreTests)
 endif()
