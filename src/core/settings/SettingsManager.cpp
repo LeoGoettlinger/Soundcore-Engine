@@ -41,6 +41,7 @@ void SettingsManager::setAudioBackend(const QString& backend)
 {
     QMutexLocker locker(&m_mutex);
     m_settings->setValue(kAudioBackend, backend);
+    locker.unlock(); // Direct signal handlers may read or update settings.
     emit settingsChanged(kAudioBackend, backend);
     emit audioSettingsChanged();
 }
@@ -55,6 +56,7 @@ void SettingsManager::setInputDeviceId(const QString& id)
 {
     QMutexLocker locker(&m_mutex);
     m_settings->setValue(kInputDevice, id);
+    locker.unlock(); // Direct signal handlers may read or update settings.
     emit settingsChanged(kInputDevice, id);
     emit audioSettingsChanged();
 }
@@ -69,6 +71,7 @@ void SettingsManager::setOutputDeviceId(const QString& id)
 {
     QMutexLocker locker(&m_mutex);
     m_settings->setValue(kOutputDevice, id);
+    locker.unlock(); // Direct signal handlers may read or update settings.
     emit settingsChanged(kOutputDevice, id);
     emit audioSettingsChanged();
 }
@@ -83,6 +86,7 @@ void SettingsManager::setSampleRate(double rate)
 {
     QMutexLocker locker(&m_mutex);
     m_settings->setValue(kSampleRate, rate);
+    locker.unlock(); // Direct signal handlers may read or update settings.
     emit settingsChanged(kSampleRate, rate);
     emit audioSettingsChanged();
 }
@@ -97,6 +101,7 @@ void SettingsManager::setBufferSize(int size)
 {
     QMutexLocker locker(&m_mutex);
     m_settings->setValue(kBufferSize, size);
+    locker.unlock(); // Direct signal handlers may read or update settings.
     emit settingsChanged(kBufferSize, size);
     emit audioSettingsChanged();
 }
@@ -111,6 +116,7 @@ void SettingsManager::setMidiInputDevice(const QString& device)
 {
     QMutexLocker locker(&m_mutex);
     m_settings->setValue(kMidiInput, device);
+    locker.unlock(); // Direct signal handlers may read or update settings.
     emit settingsChanged(kMidiInput, device);
     emit midiSettingsChanged();
 }
@@ -125,6 +131,7 @@ void SettingsManager::setMidiOutputDevice(const QString& device)
 {
     QMutexLocker locker(&m_mutex);
     m_settings->setValue(kMidiOutput, device);
+    locker.unlock(); // Direct signal handlers may read or update settings.
     emit settingsChanged(kMidiOutput, device);
     emit midiSettingsChanged();
 }
@@ -139,6 +146,7 @@ void SettingsManager::setMixcastAutoConnect(bool enabled)
 {
     QMutexLocker locker(&m_mutex);
     m_settings->setValue(kMixcastAutoConnect, enabled);
+    locker.unlock(); // Direct signal handlers may read or update settings.
     emit settingsChanged(kMixcastAutoConnect, enabled);
     emit mixcastSettingsChanged();
 }
@@ -157,6 +165,7 @@ void SettingsManager::setMixcastRouting(const QMap<QString, QVariant>& routing)
 {
     QMutexLocker locker(&m_mutex);
     m_settings->setValue(kMixcastRouting, routing);
+    locker.unlock(); // Direct signal handlers may read or update settings.
     emit settingsChanged(kMixcastRouting, QVariant::fromValue(routing));
     emit mixcastSettingsChanged();
 }
@@ -171,6 +180,7 @@ void SettingsManager::setSpotifyClientId(const QString& id)
 {
     QMutexLocker locker(&m_mutex);
     m_settings->setValue(kSpotifyClientId, id);
+    locker.unlock(); // Direct signal handlers may read or update settings.
     emit settingsChanged(kSpotifyClientId, id);
     emit streamingSettingsChanged();
 }
@@ -185,6 +195,7 @@ void SettingsManager::setSpotifyClientSecret(const QString& secret)
 {
     QMutexLocker locker(&m_mutex);
     m_settings->setValue(kSpotifyClientSecret, secret);
+    locker.unlock(); // Direct signal handlers may read or update settings.
     emit settingsChanged(kSpotifyClientSecret, secret);
     emit streamingSettingsChanged();
 }
@@ -199,6 +210,7 @@ void SettingsManager::setTidalClientId(const QString& id)
 {
     QMutexLocker locker(&m_mutex);
     m_settings->setValue(kTidalClientId, id);
+    locker.unlock(); // Direct signal handlers may read or update settings.
     emit settingsChanged(kTidalClientId, id);
     emit streamingSettingsChanged();
 }
@@ -213,6 +225,7 @@ void SettingsManager::setTidalClientSecret(const QString& secret)
 {
     QMutexLocker locker(&m_mutex);
     m_settings->setValue(kTidalClientSecret, secret);
+    locker.unlock(); // Direct signal handlers may read or update settings.
     emit settingsChanged(kTidalClientSecret, secret);
     emit streamingSettingsChanged();
 }
@@ -227,6 +240,7 @@ void SettingsManager::setMusicLibraryPaths(const QStringList& paths)
 {
     QMutexLocker locker(&m_mutex);
     m_settings->setValue(kMusicPaths, paths);
+    locker.unlock(); // Direct signal handlers may read or update settings.
     emit settingsChanged(kMusicPaths, paths);
 }
 
@@ -240,6 +254,7 @@ void SettingsManager::setStartInDjMode(bool djMode)
 {
     QMutexLocker locker(&m_mutex);
     m_settings->setValue(kStartInDjMode, djMode);
+    locker.unlock(); // Direct signal handlers may read or update settings.
     emit settingsChanged(kStartInDjMode, djMode);
 }
 
@@ -253,6 +268,7 @@ void SettingsManager::setTheme(const QString& theme)
 {
     QMutexLocker locker(&m_mutex);
     m_settings->setValue(kTheme, theme);
+    locker.unlock(); // Direct signal handlers may read or update settings.
     emit settingsChanged(kTheme, theme);
 }
 
@@ -266,5 +282,6 @@ void SettingsManager::setValue(const QString& key, const QVariant& value)
 {
     QMutexLocker locker(&m_mutex);
     m_settings->setValue(key, value);
+    locker.unlock(); // Direct signal handlers may read or update settings.
     emit settingsChanged(key, value);
 }

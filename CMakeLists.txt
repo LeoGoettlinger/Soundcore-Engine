@@ -106,6 +106,7 @@ if(Qt6Test_FOUND)
         SoundcoreUI
     )
     add_test(NAME SoundcoreTests COMMAND SoundcoreTests)
+    set_tests_properties(SoundcoreTests PROPERTIES TIMEOUT 180)
 endif()
 
 # Install

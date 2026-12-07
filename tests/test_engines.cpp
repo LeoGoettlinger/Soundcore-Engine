@@ -35,6 +35,7 @@
 #include "streaming/spotify/SpotifyManager.h"
 #include "streaming/tidal/TidalManager.h"
 #include "ui/StreamingBrowser.h"
+#include "ui/SettingsDialog.h"
 #include "ui/DjModeWidget.h"
 #include "ui/DeckWidget.h"
 #include "ui/EffectsPanel.h"
@@ -91,6 +92,7 @@ class SoundcoreTests : public QObject
     Q_OBJECT
 
 private slots:
+    void testSettingsSignalsReentrant();
     void testAudioClientRouting();
     void testAudioStreamFallbackAndRestart();
     void testAudioEncodeDecodeRoundTrip();
@@ -132,6 +134,62 @@ static std::vector<float> makeSineStereo(int sampleRate, double seconds, double 
         buf[static_cast<size_t>(f) * 2 + 1] = s;
     }
     return buf;
+}
+
+void SoundcoreTests::testSettingsSignalsReentrant()
+{
+    auto& sm = SettingsManager::instance();
+    QObject context;
+    int general = 0, audio = 0, midi = 0, mixcast = 0, streaming = 0;
+    bool valuesVisible = true, nested = false;
+    connect(&sm, &SettingsManager::settingsChanged, &context, [&](const QString& key, const QVariant& value) {
+        ++general;
+        valuesVisible &= sm.value(key) == value;
+        if (key == "audio/sampleRate" && !nested) {
+            nested = true;
+            sm.setTheme(sm.theme()); // A direct listener may also write a setting.
+        }
+    });
+    connect(&sm, &SettingsManager::audioSettingsChanged, &context, [&]() {
+        ++audio;
+        (void)sm.audioBackend(); (void)sm.inputDeviceId(); (void)sm.outputDeviceId();
+        (void)sm.sampleRate(); (void)sm.bufferSize();
+    });
+    connect(&sm, &SettingsManager::midiSettingsChanged, &context, [&]() {
+        ++midi; (void)sm.midiInputDevice(); (void)sm.midiOutputDevice();
+    });
+    connect(&sm, &SettingsManager::mixcastSettingsChanged, &context, [&]() {
+        ++mixcast; (void)sm.mixcastAutoConnect(); (void)sm.mixcastRouting();
+    });
+    connect(&sm, &SettingsManager::streamingSettingsChanged, &context, [&]() {
+        ++streaming; (void)sm.spotifyClientId(); (void)sm.spotifyClientSecret();
+        (void)sm.tidalClientId(); (void)sm.tidalClientSecret();
+    });
+    // Exercise each setter using its current effective value.
+    sm.setAudioBackend(sm.audioBackend());
+    sm.setInputDeviceId(sm.inputDeviceId());
+    sm.setOutputDeviceId(sm.outputDeviceId());
+    sm.setSampleRate(sm.sampleRate());
+    sm.setBufferSize(sm.bufferSize());
+    sm.setMidiInputDevice(sm.midiInputDevice());
+    sm.setMidiOutputDevice(sm.midiOutputDevice());
+    sm.setMixcastAutoConnect(sm.mixcastAutoConnect());
+    sm.setMixcastRouting(sm.mixcastRouting());
+    sm.setSpotifyClientId(sm.spotifyClientId());
+    sm.setSpotifyClientSecret(sm.spotifyClientSecret());
+    sm.setTidalClientId(sm.tidalClientId());
+    sm.setTidalClientSecret(sm.tidalClientSecret());
+    sm.setMusicLibraryPaths(sm.musicLibraryPaths());
+    sm.setStartInDjMode(sm.startInDjMode());
+    sm.setTheme(sm.theme());
+    sm.setValue("ui/theme", sm.theme());
+    QVERIFY(valuesVisible);
+    QVERIFY(nested);
+    QCOMPARE(general, 18);
+    QCOMPARE(audio, 5);
+    QCOMPARE(midi, 2);
+    QCOMPARE(mixcast, 2);
+    QCOMPARE(streaming, 4);
 }
 
 namespace {
@@ -1568,6 +1626,10 @@ void SoundcoreTests::testRecordingModeAndProjectUi()
     QVERIFY(status->text().contains("overrun or underrun"));
     AudioEngine::instance().errorOccurred("audio test error");
     QVERIFY(status->text().contains("audio test error"));
+    // Applying the real dialog while MainWindow listens must not deadlock on
+    // direct audioSettingsChanged handlers that immediately read settings.
+    SettingsDialog settingsDialog(nullptr, &window);
+    QVERIFY(QMetaObject::invokeMethod(&settingsDialog, "onApply"));
     auto* rec = window.findChild<AudacityIntegration*>();
     auto* widget = window.findChild<RecordModeWidget*>();
     QVERIFY(rec);
