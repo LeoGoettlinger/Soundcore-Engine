@@ -22,6 +22,8 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <new>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -419,6 +421,10 @@ void AudacityIntegration::shutdown()
 
 bool AudacityIntegration::createProject(int sampleRate, int channels)
 {
+    if (sampleRate > 768000 || channels > 256) {
+        emit errorOccurred(tr("Invalid project sample rate or channel count."));
+        return false;
+    }
     // Finish the previous transport before replacing its tracks.
     stopRecording();
     stop();
@@ -471,28 +477,53 @@ bool AudacityIntegration::openProject(const QString& filePath)
         openDb.setDatabaseName(filePath);
         openDb.setConnectOptions("QSQLITE_OPEN_READONLY");
         if (openDb.open()) {
+            // A read transaction keeps the schema and data from different
+            // revisions from being combined if another process saves the file.
+            ok = openDb.transaction() && isSoundcoreProject(openDb);
             QSqlQuery pq(openDb);
-            ok = isSoundcoreProject(openDb) &&
-                 pq.exec("SELECT sample_rate, channels FROM project WHERE id = 1") && pq.next();
+            if (ok) ok = pq.exec("SELECT sample_rate, channels, typeof(sample_rate) = 'integer' AND typeof(channels) = 'integer' FROM project WHERE id = 1 AND (SELECT count(*) FROM project) = 1") && pq.next();
             if (ok) {
-                sr = pq.value(0).toInt();
-                ch = pq.value(1).toInt();
-                ok = sr > 0 && ch > 0;
+                bool rateOk = false, channelsOk = false;
+                const qlonglong rate = pq.value(0).toLongLong(&rateOk);
+                const qlonglong channels = pq.value(1).toLongLong(&channelsOk);
+                ok = pq.value(2).toBool() && rateOk && channelsOk && rate > 0 && rate <= 768000 && channels > 0 && channels <= 256;
+                if (ok) { sr = static_cast<int>(rate); ch = static_cast<int>(channels); }
             }
 
             QSqlQuery tq(openDb);
-            if (ok) ok = tq.exec("SELECT name, channel_count, input_channel, muted, solo, gain, pan, monitor_mode, armed, audio_blob FROM tracks ORDER BY sequence_id ASC");
+            if (ok) ok = tq.exec("SELECT name, channel_count, input_channel, muted, solo, gain, pan, monitor_mode, armed, audio_blob, project_id, sequence_id, typeof(audio_blob), typeof(channel_count) = 'integer' AND typeof(input_channel) = 'integer' AND typeof(muted) = 'integer' AND typeof(solo) = 'integer' AND typeof(monitor_mode) = 'integer' AND typeof(armed) = 'integer' AND typeof(project_id) = 'integer' AND typeof(sequence_id) = 'integer' FROM tracks ORDER BY sequence_id ASC");
+            QSet<qlonglong> sequences;
             while (ok && tq.next()) {
                 RecTrack t;
+                auto integer = [&tq](int column, qlonglong& value) {
+                    bool converted = false;
+                    value = tq.value(column).toLongLong(&converted);
+                    return converted;
+                };
+                qlonglong trackChannels, input, muted, solo, monitor, armed, projectId, sequence;
+                bool gainOk = false, panOk = false;
+                const double gain = tq.value(5).toDouble(&gainOk);
+                const double pan = tq.value(6).toDouble(&panOk);
+                ok = !tq.value(0).isNull() && tq.value(13).toBool() && integer(1, trackChannels) && integer(2, input) && integer(3, muted) &&
+                     integer(4, solo) && integer(7, monitor) && integer(8, armed) &&
+                     integer(10, projectId) && integer(11, sequence) &&
+                     (trackChannels == 1 || trackChannels == 2) && input >= 0 && input <= std::numeric_limits<int>::max() &&
+                     (muted == 0 || muted == 1) && (solo == 0 || solo == 1) && (armed == 0 || armed == 1) &&
+                     monitor >= 0 && monitor <= 2 && projectId == 1 && sequence >= 0 && !sequences.contains(sequence) &&
+                     gainOk && std::isfinite(gain) && gain >= 0.0 && gain <= 2.0 &&
+                     panOk && std::isfinite(pan) && pan >= -1.0 && pan <= 1.0 &&
+                     (tq.value(12).toString() == "blob" || tq.value(12).toString() == "null");
+                if (!ok) break;
+                sequences.insert(sequence);
                 t.name = tq.value(0).toString();
-                t.channels = tq.value(1).toInt();
-                t.inputChannel = tq.value(2).toInt();
-                t.muted = tq.value(3).toBool();
-                t.solo = tq.value(4).toBool();
-                t.volume = tq.value(5).toFloat();
-                t.pan = tq.value(6).toFloat();
-                t.monitorMode = tq.value(7).toInt();
-                t.armed = tq.value(8).toBool();
+                t.channels = static_cast<int>(trackChannels);
+                t.inputChannel = static_cast<int>(input);
+                t.muted = muted != 0;
+                t.solo = solo != 0;
+                t.volume = static_cast<float>(gain);
+                t.pan = static_cast<float>(pan);
+                t.monitorMode = static_cast<int>(monitor);
+                t.armed = armed != 0;
                 QByteArray blob = tq.value(9).toByteArray();
                 if (blob.size() % (2 * static_cast<int>(sizeof(float))) != 0) {
                     ok = false;
@@ -501,10 +532,18 @@ bool AudacityIntegration::openProject(const QString& filePath)
                 if (!blob.isEmpty()) {
                     t.samples.resize(static_cast<size_t>(blob.size()) / sizeof(float));
                     std::memcpy(t.samples.data(), blob.constData(), static_cast<size_t>(blob.size()));
+                    if (!std::all_of(t.samples.cbegin(), t.samples.cend(), [](float sample) { return std::isfinite(sample); })) {
+                        ok = false;
+                        break;
+                    }
                 }
                 loadedTracks.append(std::move(t));
             }
             if (tq.lastError().isValid()) ok = false;
+            pq.finish();
+            tq.finish();
+            if (ok) ok = openDb.commit();
+            if (!ok) openDb.rollback();
             openDb.close();
         }
     }
@@ -909,6 +948,7 @@ void AudacityIntegration::stop()
 
 void AudacityIntegration::setPosition(double position)
 {
+    if (!std::isfinite(position)) return;
     position = qBound(0.0, position, 1.0);
     {
         QMutexLocker locker(&pimpl->mutex);
@@ -999,6 +1039,7 @@ int AudacityIntegration::trackMonitor(int trackIndex) const
 
 void AudacityIntegration::setTrackVolume(int trackIndex, float volume)
 {
+    if (!std::isfinite(volume)) return;
     QMutexLocker locker(&pimpl->mutex);
     volume = qBound(0.0f, volume, 2.0f);
     if (trackIndex >= 0 && trackIndex < pimpl->tracks.size() && pimpl->tracks[trackIndex].volume != volume) {
@@ -1016,6 +1057,7 @@ float AudacityIntegration::trackVolume(int trackIndex) const
 
 void AudacityIntegration::setTrackPan(int trackIndex, float pan)
 {
+    if (!std::isfinite(pan)) return;
     QMutexLocker locker(&pimpl->mutex);
     pan = qBound(-1.0f, pan, 1.0f);
     if (trackIndex >= 0 && trackIndex < pimpl->tracks.size() && pimpl->tracks[trackIndex].pan != pan) {
@@ -1040,6 +1082,7 @@ float AudacityIntegration::trackLevel(int trackIndex) const
 
 void AudacityIntegration::setMasterVolume(float volume)
 {
+    if (!std::isfinite(volume)) return;
     QMutexLocker locker(&pimpl->mutex);
     pimpl->masterVolume = qBound(0.0f, volume, 2.0f);
 }
@@ -1057,7 +1100,13 @@ bool AudacityIntegration::importAudio(int trackIndex, const QString& filePath, d
         return false;
     }
 
+    if (!std::isfinite(positionSeconds)) {
+        emit errorOccurred(tr("Invalid audio import position."));
+        return false;
+    }
     int targetSr = 48000;
+    quint64 generation = 0;
+    QUuid trackId;
     {
         QMutexLocker locker(&pimpl->mutex);
         if (pimpl->recording) {
@@ -1068,11 +1117,25 @@ bool AudacityIntegration::importAudio(int trackIndex, const QString& filePath, d
         if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
             return false;
         targetSr = pimpl->sampleRate;
+        generation = pimpl->projectGeneration;
+        trackId = pimpl->tracks.at(trackIndex).id;
     }
+    const long double frameOffset = static_cast<long double>(std::max(0.0, positionSeconds)) * targetSr;
+    const size_t maxFrames = std::vector<float>().max_size() / 2;
+    if (frameOffset >= static_cast<long double>(maxFrames)) {
+        emit errorOccurred(tr("Audio import position is too large."));
+        return false;
+    }
+    const size_t insertFrame = static_cast<size_t>(frameOffset);
 
     AudioDecoder::DecodedAudio decoded = AudioDecoder::decodeFile(filePath, targetSr, 2);
     if (!decoded.valid) {
         emit errorOccurred(decoded.error);
+        return false;
+    }
+    if (decoded.samples.size() % 2 != 0 || decoded.samples.size() / 2 > maxFrames - insertFrame ||
+        !std::all_of(decoded.samples.cbegin(), decoded.samples.cend(), [](float sample) { return std::isfinite(sample); })) {
+        emit errorOccurred(tr("Invalid or oversized audio data in import."));
         return false;
     }
 
@@ -1083,19 +1146,32 @@ bool AudacityIntegration::importAudio(int trackIndex, const QString& filePath, d
             emit errorOccurred(tr("Stop or pause recording before editing tracks."));
             return false;
         }
-        if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
+        if (generation != pimpl->projectGeneration || trackIndex < 0 || trackIndex >= pimpl->tracks.size() ||
+            pimpl->tracks.at(trackIndex).id != trackId) {
+            locker.unlock();
+            emit errorOccurred(tr("Project or target track changed during audio import."));
             return false;
+        }
+        // Build the result before changing the project or its undo history.
+        std::vector<float> merged;
+        try {
+            merged = pimpl->tracks.at(trackIndex).samples;
+            const size_t neededSize = (insertFrame + decoded.samples.size() / 2) * 2;
+            if (merged.size() < neededSize) merged.resize(neededSize, 0.0f);
+            for (size_t i = 0; i < decoded.samples.size(); ++i)
+                merged[insertFrame * 2 + i] = std::clamp(merged[insertFrame * 2 + i] + decoded.samples[i], -1.0f, 1.0f);
+        } catch (const std::bad_alloc&) {
+            locker.unlock();
+            emit errorOccurred(tr("Not enough memory to import audio."));
+            return false;
+        } catch (const std::length_error&) {
+            locker.unlock();
+            emit errorOccurred(tr("Audio import is too large."));
+            return false;
+        }
         pimpl->pushUndo();
         auto& t = pimpl->tracks[trackIndex];
-        size_t insertFrame = static_cast<size_t>(std::max(0.0, positionSeconds) * pimpl->sampleRate);
-        size_t decodedFrames = decoded.samples.size() / 2;
-        size_t neededSize = (insertFrame + decodedFrames) * 2;
-        if (t.samples.size() < neededSize) {
-            t.samples.resize(neededSize, 0.0f);
-        }
-        for (size_t i = 0; i < decoded.samples.size(); ++i) {
-            t.samples[insertFrame * 2 + i] = std::clamp(t.samples[insertFrame * 2 + i] + decoded.samples[i], -1.0f, 1.0f);
-        }
+        t.samples = std::move(merged);
         if (t.name.startsWith("Track ") && !decoded.title.isEmpty()) {
             t.name = decoded.title;
         }
@@ -1138,6 +1214,7 @@ void AudacityIntegration::setSelectedTrack(int trackIndex)
 
 void AudacityIntegration::setSelection(double start, double end)
 {
+    if (!std::isfinite(start) || !std::isfinite(end)) return;
     QMutexLocker locker(&pimpl->mutex);
     pimpl->selectionStartNorm = qBound(0.0, std::min(start, end), 1.0);
     pimpl->selectionEndNorm = qBound(0.0, std::max(start, end), 1.0);
@@ -1145,6 +1222,7 @@ void AudacityIntegration::setSelection(double start, double end)
 
 void AudacityIntegration::setSelection(int trackIndex, double start, double end)
 {
+    if (!std::isfinite(start) || !std::isfinite(end)) return;
     QMutexLocker locker(&pimpl->mutex);
     if (trackIndex >= 0 && trackIndex < pimpl->tracks.size()) {
         pimpl->selectedTrack = trackIndex;
@@ -1516,7 +1594,7 @@ void AudacityIntegration::processAudio(const float* input, int inChannels, float
             for (int i = 0; i < pimpl->tracks.size(); ++i) {
                 const auto& track = pimpl->tracks[i];
                 if (track.armed && (track.inputChannel < 0 || track.inputChannel >= inChannels ||
-                    (track.channels == 2 && track.inputChannel + 1 >= inChannels))) {
+                    (track.channels == 2 && track.inputChannel >= inChannels - 1))) {
                     problem = tr("Recording stopped: track %1 requires an unavailable input channel.").arg(i + 1);
                     break;
                 }
@@ -1568,6 +1646,8 @@ void AudacityIntegration::processAudio(const float* input, int inChannels, float
                 for (int f = 0; f < frames; ++f) {
                     float sL = input[f * inChannels + chL];
                     float sR = input[f * inChannels + chR];
+                    if (!std::isfinite(sL)) sL = 0.0f;
+                    if (!std::isfinite(sR)) sR = 0.0f;
                     t.samples[(writeStart + f) * 2] = sL;
                     t.samples[(writeStart + f) * 2 + 1] = sR;
                     peakSq += sL * sL + sR * sR;
@@ -1609,11 +1689,15 @@ void AudacityIntegration::processAudio(const float* input, int inChannels, float
                     if (f == frames - 1) {
                         t.lastLevel = 0.5f * (std::abs(sL) + std::abs(sR)) * t.volume;
                     }
-                } else if (input && inChannels > 0 && (t.monitorMode == 2 || (t.monitorMode == 1 && t.armed))) {
-                    int chL = t.inputChannel < inChannels ? t.inputChannel : 0;
-                    int chR = (t.channels == 2 && chL + 1 < inChannels) ? chL + 1 : chL;
-                    mixL += input[f * inChannels + chL] * gainL;
-                    mixR += input[f * inChannels + chR] * gainR;
+                } else if (input && inChannels > 0 && t.inputChannel >= 0 && t.inputChannel < inChannels &&
+                           (t.channels != 2 || t.inputChannel < inChannels - 1) &&
+                           (t.monitorMode == 2 || (t.monitorMode == 1 && t.armed))) {
+                    int chL = t.inputChannel;
+                    int chR = t.channels == 2 ? chL + 1 : chL;
+                    const float left = input[f * inChannels + chL];
+                    const float right = input[f * inChannels + chR];
+                    mixL += (std::isfinite(left) ? left : 0.0f) * gainL;
+                    mixR += (std::isfinite(right) ? right : 0.0f) * gainR;
                 }
             }
 

@@ -86,6 +86,10 @@ AudioDecoder::DecodedAudio AudioDecoder::decodeFile(const QString& filePath, int
     result.filePath = filePath;
     result.sampleRate = targetSampleRate;
     result.channels = targetChannels;
+    if (targetSampleRate <= 0 || targetSampleRate > 768000 || targetChannels <= 0 || targetChannels > 256) {
+        result.error = "Invalid target sample rate or channel count";
+        return result;
+    }
 
     AVFormatContext* fmtCtx = nullptr;
     int ret = avformat_open_input(&fmtCtx, filePath.toUtf8().constData(), nullptr, nullptr);

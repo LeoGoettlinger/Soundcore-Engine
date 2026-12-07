@@ -4,12 +4,14 @@
 #include <QTcpSocket>
 #include <QSqlDatabase>
 #include <QSqlQuery>
+#include <QSqlError>
 #include <QTableView>
 #include <QMessageBox>
 #include <QAbstractButton>
 #include <QMouseEvent>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "core/audio/AudioDecoder.h"
@@ -85,6 +87,7 @@ private slots:
     void testUnsupportedOperationsAndCompressor();
     void testAudacityRecordingAndSqliteRoundTrip();
     void testProjectSafety();
+    void testMalformedProjectAndImportSafety();
     void testUnsavedProjectProtection();
     void testRecordingExportSampleRate();
     void testRecordingInputSafety();
@@ -923,6 +926,144 @@ void SoundcoreTests::testRecordingExportSampleRate()
         if (decoded.samples[(i - 1) * 2] <= 0 && decoded.samples[i * 2] > 0) ++crossings;
     const double frequency = crossings * 24000.0 / frames;
     QVERIFY(std::abs(frequency - 440.0) < 5.0);
+    rec.shutdown();
+}
+
+void SoundcoreTests::testMalformedProjectAndImportSafety()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const auto tone = makeSineStereo(48000, 0.1, 330.0);
+    const QString wav = dir.filePath("tone.wav");
+    QVERIFY(AudioEncoder::encodeBuffer(wav, "WAV", tone, 48000, 2, 16));
+    for (const auto& params : {std::pair<int, int>{0, 2}, {48000, 0}, {-1, 2}, {48000, 257}}) {
+        const auto decoded = AudioDecoder::decodeFile(wav, params.first, params.second);
+        QVERIFY(!decoded.valid);
+        QVERIFY(!decoded.error.isEmpty());
+    }
+
+    AudacityIntegration rec;
+    QVERIFY(rec.initialize());
+    QVERIFY(rec.importAudio(0, wav));
+    const auto original = rec.getWaveformData(0, 0, 256);
+    const QString valid = dir.filePath("valid.sceproj");
+    QVERIFY(rec.saveProject(valid));
+    QVERIFY(!rec.isProjectModified());
+    const bool hadUndo = rec.canUndo();
+    for (double position : {std::numeric_limits<double>::quiet_NaN(),
+                            std::numeric_limits<double>::infinity(),
+                            std::numeric_limits<double>::max()}) {
+        QVERIFY(!rec.importAudio(0, wav, position));
+        QCOMPARE(rec.getWaveformData(0, 0, 256), original);
+        QVERIFY(!rec.isProjectModified());
+        QCOMPARE(rec.canUndo(), hadUndo);
+    }
+
+    // Input monitoring must never silently fall back to another input channel.
+    QVERIFY(rec.addTrack(2));
+    rec.setTrackArmed(0, false);
+    rec.setTrackMonitor(0, 0);
+    rec.setTrackMonitor(1, 0);
+    rec.setTrackInputChannel(1, 1); // Stereo pair exceeds the two-channel device.
+    std::vector<float> input(256 * 2, 0.7f), withoutMonitor(256 * 2), withMonitor(256 * 2);
+    rec.setPosition(0);
+    rec.play();
+    rec.processAudio(input.data(), 2, withoutMonitor.data(), 2, 256, 48000);
+    rec.setPosition(0);
+    rec.setTrackMonitor(1, 2);
+    rec.processAudio(input.data(), 2, withMonitor.data(), 2, 256, 48000);
+    QCOMPARE(withMonitor, withoutMonitor);
+    rec.stop();
+
+    // Invalid projects are rejected without replacing or stopping a session.
+    const QStringList alterations = {
+        "UPDATE tracks SET input_channel = -1",
+        "UPDATE tracks SET input_channel = 2147483648",
+        "UPDATE tracks SET channel_count = 3",
+        "UPDATE tracks SET gain = 3.0",
+        "UPDATE tracks SET pan = 2.0",
+        "UPDATE tracks SET monitor_mode = 4",
+        "UPDATE tracks SET armed = 2",
+        "UPDATE tracks SET project_id = 2",
+        "UPDATE tracks SET sequence_id = -1",
+        "UPDATE tracks SET audio_blob = x'000000'",
+        "UPDATE project SET sample_rate = 0",
+        "UPDATE project SET sample_rate = 48000.5",
+        "UPDATE project SET channels = 257",
+        "INSERT INTO tracks (project_id, name, channel_count, input_channel, muted, solo, gain, pan, monitor_mode, armed, sequence_id, audio_blob) SELECT project_id, name, channel_count, input_channel, muted, solo, gain, pan, monitor_mode, armed, sequence_id, audio_blob FROM tracks"
+    };
+    rec.setTrackArmed(0, true);
+    QVERIFY(rec.startRecording());
+    const QString current = rec.currentProjectPath();
+    for (int i = 0; i < alterations.size(); ++i) {
+        const QString bad = dir.filePath(QString("bad%1.sceproj").arg(i));
+        QVERIFY(QFile::copy(valid, bad));
+        const QString conn = QString("malformed%1").arg(i);
+        {
+            QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", conn);
+            db.setDatabaseName(bad);
+            QVERIFY(db.open());
+            QSqlQuery query(db);
+            QVERIFY2(query.exec(alterations[i]), qPrintable(query.lastError().text()));
+        }
+        QSqlDatabase::removeDatabase(conn);
+        QVERIFY(!rec.openProject(bad));
+        QVERIFY(rec.isRecording());
+        QCOMPARE(rec.currentProjectPath(), current);
+        QCOMPARE(rec.getWaveformData(0, 0, 256), original);
+    }
+    const QString nanProject = dir.filePath("nonfinite.sceproj");
+    QVERIFY(QFile::copy(valid, nanProject));
+    {
+        QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", "nonfinite_test");
+        db.setDatabaseName(nanProject);
+        QVERIFY(db.open());
+        float samples[] = {std::numeric_limits<float>::quiet_NaN(), 0.0f};
+        QSqlQuery query(db);
+        query.prepare("UPDATE tracks SET audio_blob = ?");
+        query.addBindValue(QByteArray(reinterpret_cast<const char*>(samples), sizeof(samples)));
+        QVERIFY(query.exec());
+    }
+    QSqlDatabase::removeDatabase("nonfinite_test");
+    QVERIFY(!rec.openProject(nanProject));
+    QVERIFY(rec.isRecording());
+    QCOMPARE(rec.getWaveformData(0, 0, 256), original);
+    QVERIFY(!rec.createProject(1000000, 2));
+    QVERIFY(rec.isRecording());
+    rec.stopRecording();
+
+    // INT_MAX used to overflow when validating the second stereo channel.
+    rec.setTrackArmed(0, false);
+    rec.setTrackArmed(1, true);
+    rec.setTrackInputChannel(1, std::numeric_limits<int>::max());
+    QSignalSpy errors(&rec, &AudacityIntegration::errorOccurred);
+    QVERIFY(rec.startRecording());
+    rec.processAudio(input.data(), 2, withMonitor.data(), 2, 256, 48000);
+    QVERIFY(!rec.isRecording());
+    QTRY_COMPARE(errors.size(), 1);
+    QVERIFY(errors[0][0].toString().contains("unavailable input"));
+
+    // Non-finite device samples must not poison the mix or saved project.
+    QVERIFY(rec.createProject(48000, 2));
+    input[0] = std::numeric_limits<float>::quiet_NaN();
+    input[1] = std::numeric_limits<float>::infinity();
+    std::fill(withMonitor.begin(), withMonitor.end(), 0.0f);
+    rec.setTrackVolume(0, std::numeric_limits<float>::quiet_NaN());
+    rec.setTrackPan(0, std::numeric_limits<float>::infinity());
+    rec.setMasterVolume(std::numeric_limits<float>::quiet_NaN());
+    QCOMPARE(rec.trackVolume(0), 1.0f);
+    QCOMPARE(rec.trackPan(0), 0.0f);
+    QVERIFY(rec.startRecording());
+    rec.processAudio(input.data(), 2, withMonitor.data(), 2, 256, 48000);
+    rec.stopRecording();
+    const auto sanitized = rec.getWaveformData(0, 0, 1);
+    QCOMPARE(sanitized.size(), 2);
+    QCOMPARE(sanitized[0], 0.0f);
+    QCOMPARE(sanitized[1], 0.0f);
+    QVERIFY(std::all_of(withMonitor.cbegin(), withMonitor.cend(), [](float v) { return std::isfinite(v); }));
+    const QString safeProject = dir.filePath("sanitized.sceproj");
+    QVERIFY(rec.saveProject(safeProject));
+    QVERIFY(rec.openProject(safeProject));
     rec.shutdown();
 }
 
