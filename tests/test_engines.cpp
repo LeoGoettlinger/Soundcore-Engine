@@ -13,6 +13,13 @@
 #include <cstring>
 #include <limits>
 #include <vector>
+#include <deque>
+#include <array>
+#include <random>
+#include <thread>
+#include <atomic>
+#include <stdexcept>
+#include <QElapsedTimer>
 
 #include "core/audio/AudioDecoder.h"
 #include "core/audio/AudioEncoder.h"
@@ -106,6 +113,8 @@ private slots:
     void testLogoutIgnoresLateTokenRefresh();
     void testStreamingDeckRequestCorrelation();
     void testRingBufferLockFree();
+    void testRingBufferCapacityAndConversion();
+    void testRingBufferConcurrentTransfer();
     void testSampleRateConverterBackpressure();
     void testMixcastProtocolAndSettings();
 };
@@ -1920,6 +1929,152 @@ void SoundcoreTests::testRingBufferLockFree()
     int outFrames = src.process(sine44.data(), static_cast<int>(sine44.size() / 2), resampled.data(), 6000);
     int flushed = src.flush(resampled.data() + outFrames * 2, 6000 - outFrames);
     QVERIFY(outFrames + flushed > 4500);
+}
+
+void SoundcoreTests::testRingBufferCapacityAndConversion()
+{
+    QVERIFY_EXCEPTION_THROWN(RingBuffer(0, 4), std::invalid_argument);
+    QVERIFY_EXCEPTION_THROWN(RingBuffer(1, 0), std::invalid_argument);
+    QVERIFY_EXCEPTION_THROWN(RingBuffer(-1, 4), std::invalid_argument);
+
+    RingBuffer one(1, 1);
+    float oneIn = 0.6f, oneOut = 0.0f;
+    QCOMPARE(one.availableWrite(), 1);
+    QCOMPARE(one.write(&oneIn, 1, 1), 1);
+    QCOMPARE(one.availableRead(), 1);
+    QCOMPARE(one.availableWrite(), 0);
+    QCOMPARE(one.write(&oneIn, 1, 1), 0);
+    QCOMPARE(one.peek(&oneOut, 1, 1), 1);
+    QCOMPARE(oneOut, oneIn);
+    QCOMPARE(one.availableRead(), 1);
+    QCOMPARE(one.read(&oneOut, 1, 1), 1);
+    QCOMPARE(one.availableRead(), 0);
+
+    RingBuffer rb(2, 4);
+    const float first[] = {1, 2, 3, 4, 5, 6, 7, 8};
+    float result[16]{};
+    QCOMPARE(rb.write(first, 4, 2), 4);
+    QCOMPARE(rb.availableRead(), 4);
+    QCOMPARE(rb.availableWrite(), 0);
+    QCOMPARE(rb.write(first, 1, 2), 0);
+    QCOMPARE(rb.peek(result, 4, 2), 4);
+    QVERIFY(std::equal(result, result + 8, first));
+    QCOMPARE(rb.getRmsLevel(-1), 0.0f);
+    QCOMPARE(rb.getRmsLevel(2), 0.0f);
+    QVERIFY(std::abs(rb.getRmsLevel(0) - std::sqrt(21.0f)) < 1e-6f);
+    QCOMPARE(rb.read(result, 3, 2), 3);
+    const float second[] = {9, 10, 11, 12, 13, 14, 15, 16};
+    QCOMPARE(rb.write(second, 4, 2), 3); // Short write, no overwrite.
+    QCOMPARE(rb.availableRead(), 4);
+    QCOMPARE(rb.read(result, 4, 2), 4);
+    const float wrapped[] = {7, 8, 9, 10, 11, 12, 13, 14};
+    QVERIFY(std::equal(result, result + 8, wrapped));
+    QCOMPARE(rb.read(result, 1, 2), 0);
+
+    // Reject invalid counts before changing cursors or writing outside frames.
+    QCOMPARE(rb.write(first, 1, 0), 0);
+    QCOMPARE(rb.write(first, 1, 2, 3), 0);
+    QCOMPARE(rb.write(nullptr, 1, 2), 0);
+    QCOMPARE(rb.write(first, 2, 2), 2);
+    QCOMPARE(rb.read(result, 1, 1), 0);
+    QCOMPARE(rb.peek(result, 1, 3), 0);
+    QCOMPARE(rb.read(result, 1, 2, 0), 0);
+    QCOMPARE(rb.availableRead(), 2);
+    rb.clear();
+    QCOMPARE(rb.availableRead(), 0);
+    QCOMPARE(rb.availableWrite(), 4);
+    QCOMPARE(rb.getRmsLevel(0), 0.0f);
+
+    const float mono[] = {0.25f, -0.5f, 0.75f};
+    QCOMPARE(rb.write(mono, 3, 1), 3);
+    QCOMPARE(rb.peek(result, 3, 2), 3);
+    const float doubled[] = {0.25f, 0.25f, -0.5f, -0.5f, 0.75f, 0.75f};
+    QVERIFY(std::equal(result, result + 6, doubled));
+    QCOMPARE(rb.read(result, 3, 2, 1), 3);
+    QVERIFY(std::equal(result, result + 3, mono));
+    const float asymmetric[] = {1, 0, 0, 1, 1, -1};
+    QCOMPARE(rb.write(asymmetric, 3, 2), 3);
+    QCOMPARE(rb.peek(result, 3, 2, 1), 3);
+    QCOMPARE(result[0], 0.5f);
+    QCOMPARE(result[1], 0.5f);
+    QCOMPARE(result[2], 0.0f);
+    QCOMPARE(rb.read(result, 3, 2, 3), 3);
+    const float expanded[] = {1, 0, 0, 0, 1, 0, 1, -1, 0};
+    QVERIFY(std::equal(result, result + 9, expanded));
+
+    // Model the queue through many full, empty, partial and wrapped transfers.
+    RingBuffer randomBuffer(2, 7);
+    std::deque<std::array<float, 2>> expected;
+    std::mt19937 rng(7612);
+    int sequence = 0;
+    for (int step = 0; step < 10000; ++step) {
+        const int count = static_cast<int>(rng() % 12);
+        if (rng() % 2 == 0) {
+            std::vector<float> input(static_cast<size_t>(count) * 2);
+            for (int i = 0; i < count; ++i) {
+                input[2*i] = static_cast<float>(sequence + i);
+                input[2*i+1] = static_cast<float>(-sequence - i);
+            }
+            const int accepted = std::min(count, 7 - static_cast<int>(expected.size()));
+            QCOMPARE(randomBuffer.write(input.data(), count, 2), accepted);
+            for (int i = 0; i < accepted; ++i) expected.push_back({input[2*i], input[2*i+1]});
+            sequence += accepted;
+        } else {
+            std::vector<float> output(static_cast<size_t>(count) * 2);
+            const int taken = std::min(count, static_cast<int>(expected.size()));
+            const bool peek = rng() % 3 == 0;
+            const int actual = peek ? randomBuffer.peek(output.data(), count, 2)
+                                    : randomBuffer.read(output.data(), count, 2);
+            QCOMPARE(actual, taken);
+            for (int i = 0; i < taken; ++i) {
+                QCOMPARE(output[2*i], expected[static_cast<size_t>(i)][0]);
+                QCOMPARE(output[2*i+1], expected[static_cast<size_t>(i)][1]);
+            }
+            if (!peek) for (int i = 0; i < taken; ++i) expected.pop_front();
+        }
+        QCOMPARE(randomBuffer.availableRead(), static_cast<int>(expected.size()));
+        QCOMPARE(randomBuffer.availableWrite(), 7 - static_cast<int>(expected.size()));
+    }
+}
+
+void SoundcoreTests::testRingBufferConcurrentTransfer()
+{
+    RingBuffer rb(2, 17);
+    constexpr int total = 200000;
+    std::atomic<bool> stop{false};
+    std::thread producer([&]() {
+        int sent = 0;
+        while (sent < total && !stop.load(std::memory_order_relaxed)) {
+            const int count = std::min(7, total - sent);
+            float data[14];
+            for (int i = 0; i < count; ++i) {
+                data[2*i] = static_cast<float>(sent + i);
+                data[2*i+1] = -static_cast<float>(sent + i);
+            }
+            const int written = rb.write(data, count, 2);
+            sent += written;
+            if (!written) std::this_thread::yield();
+        }
+    });
+    int received = 0;
+    bool correct = true;
+    QElapsedTimer timer;
+    timer.start();
+    while (received < total && correct && timer.elapsed() < 15000) {
+        float data[22];
+        const int count = rb.read(data, 11, 2);
+        for (int i = 0; i < count; ++i) {
+            const float expected = static_cast<float>(received + i);
+            if (data[2*i] != expected || data[2*i+1] != -expected) correct = false;
+        }
+        received += count;
+        if (!count) std::this_thread::yield();
+    }
+    stop.store(true, std::memory_order_relaxed);
+    producer.join();
+    QVERIFY2(correct, "Concurrent transfer lost or reordered samples");
+    QCOMPARE(received, total);
+    QCOMPARE(rb.availableRead(), 0);
 }
 
 void SoundcoreTests::testMixcastProtocolAndSettings()

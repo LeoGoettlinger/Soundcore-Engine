@@ -472,7 +472,7 @@ void AudioEngine::processAudio(const float* input, float* output, unsigned long 
                 std::fill(pimpl->scratchBuffer.begin(), pimpl->scratchBuffer.begin() + needed, 0.0f);
                 int readFrames = client.outputBuffer->read(pimpl->scratchBuffer.data(),
                                                            static_cast<int>(frames),
-                                                           client.channelCount,
+                                                           client.outputBuffer->channels(),
                                                            outChannels);
                 size_t total = static_cast<size_t>(readFrames) * outChannels;
                 for (size_t i = 0; i < total; ++i) {
@@ -481,7 +481,7 @@ void AudioEngine::processAudio(const float* input, float* output, unsigned long 
             }
             if (input && inChannels > 0 && client.inputBuffer &&
                 (client.type == ClientType::Recorder || client.type == ClientType::Monitor)) {
-                client.inputBuffer->write(input, static_cast<int>(frames), inChannels, inChannels);
+                client.inputBuffer->write(input, static_cast<int>(frames), inChannels);
             }
         }
     }
