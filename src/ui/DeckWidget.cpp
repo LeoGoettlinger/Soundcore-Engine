@@ -17,6 +17,7 @@
 DeckWidget::DeckWidget(int deckNumber, MixxxIntegration* mixxx, QWidget* parent)
     : QWidget(parent), m_deckNumber(deckNumber), m_mixxx(mixxx)
 {
+    setObjectName(QString("deckWidget%1").arg(m_deckNumber));
     setupUi();
     setMinimumWidth(220);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);

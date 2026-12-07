@@ -441,12 +441,13 @@ void SoundcoreTests::testDjTransportAndUi()
     MixxxIntegration dj;
     QVERIFY(dj.initialize());
     DjModeWidget ui(&dj);
-    const auto decks = ui.findChildren<DeckWidget*>();
-    QCOMPARE(decks.size(), 4);
-    auto* play = decks[0]->findChild<QPushButton*>("deckPlay");
-    auto* loop = decks[0]->findChild<QPushButton*>("deckLoop");
-    auto* cue = decks[0]->findChild<QPushButton*>("deckCue");
-    auto* pitch = decks[0]->findChild<QSlider*>("deckPitch");
+    QCOMPARE(ui.findChildren<DeckWidget*>().size(), 4);
+    auto* deck1 = ui.findChild<DeckWidget*>("deckWidget1");
+    QVERIFY(deck1);
+    auto* play = deck1->findChild<QPushButton*>("deckPlay");
+    auto* loop = deck1->findChild<QPushButton*>("deckLoop");
+    auto* cue = deck1->findChild<QPushButton*>("deckCue");
+    auto* pitch = deck1->findChild<QSlider*>("deckPitch");
     QVERIFY(play && loop && cue && pitch);
     play->click();
     QVERIFY(!play->isChecked());
@@ -483,7 +484,7 @@ void SoundcoreTests::testDjTransportAndUi()
     QVERIFY(std::abs(dj.rate(1) - 1.7) < 0.0001);
     QCOMPARE(pitch->value(), 70);
     bool bpmUpdated = false;
-    for (auto* label : decks[0]->findChildren<QLabel*>())
+    for (auto* label : deck1->findChildren<QLabel*>())
         if (label->text() == "BPM: 204.0") bpmUpdated = true;
     QVERIFY(bpmUpdated);
     dj.stop(2);
