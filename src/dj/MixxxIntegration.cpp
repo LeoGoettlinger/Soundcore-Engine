@@ -150,9 +150,9 @@ struct DeckState {
 
     double framePos = 0.0;
     bool playing = false;
+    quint64 transportVersion = 0;
     double rate = 1.0;
     float volume = 0.8f;
-    bool cue = false;
 
     float eqHigh = 1.0f;
     float eqMid = 1.0f;
@@ -320,7 +320,6 @@ bool MixxxIntegration::initialize()
         for (int i = 0; i < 4; ++i) {
             double pos = 0.0;
             bool playing = false;
-            bool ended = false;
             {
                 QMutexLocker locker(&pimpl->mutex);
                 auto& d = pimpl->decks[i];
@@ -328,17 +327,11 @@ bool MixxxIntegration::initialize()
                     double totalFrames = static_cast<double>(d.samples.size() / d.channels);
                     pos = std::clamp(d.framePos / totalFrames, 0.0, 1.0);
                     playing = d.playing;
-                    if (!d.playing && pos >= 0.9999 && pimpl->lastPosEmit[i] < 0.9999) {
-                        ended = true;
-                    }
                 }
             }
-            if (playing || ended || std::abs(pos - pimpl->lastPosEmit[i]) > 0.0005) {
+            if (playing || std::abs(pos - pimpl->lastPosEmit[i]) > 0.0005) {
                 pimpl->lastPosEmit[i] = pos;
                 emit deckPositionChanged(i + 1, pos);
-                if (ended) {
-                    emit deckPlayingChanged(i + 1, false);
-                }
             }
         }
         emit masterLevelsChanged(pimpl->levelL.load(std::memory_order_relaxed),
@@ -378,6 +371,13 @@ void MixxxIntegration::shutdown()
         AudioEngine::instance().unregisterAudioCallback(pimpl->audioCallbackId);
         pimpl->audioCallbackId = -1;
     }
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        for (auto& deck : pimpl->decks) {
+            ++deck.transportVersion;
+            deck.playing = false;
+        }
+    }
 
     stopRecording();
     stopBroadcast();
@@ -416,6 +416,7 @@ bool MixxxIntegration::loadTrack(int deck, const QString& filePath)
     {
         QMutexLocker locker(&pimpl->mutex);
         auto& d = pimpl->decks[deck - 1];
+        ++d.transportVersion;
         d.playing = false;
         d.framePos = 0.0;
         d.filePath = filePath;
@@ -513,10 +514,11 @@ void MixxxIntegration::play(int deck)
         auto& d = pimpl->decks[deck - 1];
         if (!d.samples.empty()) {
             size_t totalFrames = d.samples.size() / d.channels;
-            if (d.framePos >= static_cast<double>(totalFrames - 1)) {
+            if (d.framePos >= static_cast<double>(totalFrames)) {
                 d.framePos = 0.0;
             }
             if (!d.playing) {
+                ++d.transportVersion;
                 d.playing = true;
                 changed = true;
             }
@@ -533,6 +535,7 @@ void MixxxIntegration::pause(int deck)
         QMutexLocker locker(&pimpl->mutex);
         auto& d = pimpl->decks[deck - 1];
         if (d.playing) {
+            ++d.transportVersion;
             d.playing = false;
             changed = true;
         }
@@ -546,6 +549,7 @@ void MixxxIntegration::stop(int deck)
     {
         QMutexLocker locker(&pimpl->mutex);
         auto& d = pimpl->decks[deck - 1];
+        ++d.transportVersion;
         d.playing = false;
         d.framePos = 0.0;
     }
@@ -555,6 +559,7 @@ void MixxxIntegration::stop(int deck)
 
 void MixxxIntegration::setPosition(int deck, double position)
 {
+    if (!std::isfinite(position)) return;
     if (deck < 1 || deck > 4) return;
     position = qBound(0.0, position, 1.0);
     {
@@ -562,7 +567,7 @@ void MixxxIntegration::setPosition(int deck, double position)
         auto& d = pimpl->decks[deck - 1];
         if (!d.samples.empty()) {
             double totalFrames = static_cast<double>(d.samples.size() / d.channels);
-            d.framePos = position * (totalFrames - 1.0);
+            d.framePos = position * totalFrames;
         }
     }
     emit deckPositionChanged(deck, position);
@@ -580,6 +585,7 @@ double MixxxIntegration::position(int deck) const
 
 void MixxxIntegration::setRate(int deck, double rate)
 {
+    if (!std::isfinite(rate)) return;
     if (deck < 1 || deck > 4) return;
     rate = qBound(0.25, rate, 4.0);
     {
@@ -598,6 +604,7 @@ double MixxxIntegration::rate(int deck) const
 
 void MixxxIntegration::setVolume(int deck, float volume)
 {
+    if (!std::isfinite(volume)) return;
     if (deck < 1 || deck > 4) return;
     volume = qBound(0.0f, volume, 1.0f);
     {
@@ -616,6 +623,7 @@ float MixxxIntegration::volume(int deck) const
 
 void MixxxIntegration::setEq(int deck, float high, float mid, float low)
 {
+    if (!std::isfinite(high) || !std::isfinite(mid) || !std::isfinite(low)) return;
     if (deck < 1 || deck > 4) return;
     high = qBound(0.0f, high, 2.0f);
     mid = qBound(0.0f, mid, 2.0f);
@@ -633,6 +641,7 @@ void MixxxIntegration::setEq(int deck, float high, float mid, float low)
 
 void MixxxIntegration::setFilter(int deck, float frequency, float resonance)
 {
+    if (!std::isfinite(frequency) || !std::isfinite(resonance)) return;
     if (deck < 1 || deck > 4) return;
     {
         QMutexLocker locker(&pimpl->mutex);
@@ -656,7 +665,7 @@ void MixxxIntegration::triggerHotcue(int deck, int hotcue)
         if (stored < 0.0) {
             stored = std::clamp(d.framePos / totalFrames, 0.0, 1.0);
         } else {
-            d.framePos = stored * (totalFrames - 1.0);
+            d.framePos = stored * totalFrames;
             jumpPos = stored;
         }
     }
@@ -667,6 +676,7 @@ void MixxxIntegration::triggerHotcue(int deck, int hotcue)
 
 void MixxxIntegration::setHotcue(int deck, int hotcue, double pos)
 {
+    if (!std::isfinite(pos)) return;
     if (deck < 1 || deck > 4 || hotcue < 1 || hotcue > 8) return;
     QMutexLocker locker(&pimpl->mutex);
     pimpl->decks[deck - 1].hotcues[hotcue - 1] = qBound(0.0, pos, 1.0);
@@ -686,43 +696,55 @@ double MixxxIntegration::hotcuePosition(int deck, int hotcue) const
     return pimpl->decks[deck - 1].hotcues[hotcue - 1];
 }
 
-void MixxxIntegration::setLoop(int deck, bool enabled, double start, double end)
+bool MixxxIntegration::setLoop(int deck, bool enabled, double start, double end)
 {
-    if (deck < 1 || deck > 4) return;
+    if (deck < 1 || deck > 4 || !std::isfinite(start) || !std::isfinite(end)) return false;
     start = qBound(0.0, start, 1.0);
     end = qBound(0.0, end, 1.0);
     if (start > end) std::swap(start, end);
-    if (end - start < 0.001) end = std::min(1.0, start + 0.01);
-
-    QMutexLocker locker(&pimpl->mutex);
-    auto& d = pimpl->decks[deck - 1];
-    d.loopEnabled = enabled;
-    d.loopStart = start;
-    d.loopEnd = end;
+    bool valid = true;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        auto& d = pimpl->decks[deck - 1];
+        const size_t totalFrames = d.samples.size() / d.channels;
+        if (enabled && (totalFrames == 0 || (end - start) * totalFrames < 1.0)) {
+            valid = false;
+        } else {
+            d.loopEnabled = enabled;
+            if (enabled) { d.loopStart = start; d.loopEnd = end; }
+        }
+    }
+    if (!valid) emit errorOccurred(tr("Load a track and select a loop at least one frame long."));
+    return valid;
 }
 
 void MixxxIntegration::syncDeck(int deck)
 {
     if (deck < 1 || deck > 4) return;
     double targetRate = 1.0;
+    bool found = false;
     {
         QMutexLocker locker(&pimpl->mutex);
         const auto& self = pimpl->decks[deck - 1];
-        if (self.bpm <= 0.0) return;
-        for (int i = 0; i < 4; ++i) {
-            if (i != deck - 1 && pimpl->decks[i].playing && pimpl->decks[i].bpm > 0.0) {
-                double effectiveBpm = pimpl->decks[i].bpm * pimpl->decks[i].rate;
-                targetRate = qBound(0.25, effectiveBpm / self.bpm, 4.0);
-                break;
+        if (!self.samples.empty() && self.bpm > 0.0) {
+            for (int i = 0; i < 4; ++i) {
+                if (i != deck - 1 && pimpl->decks[i].playing && pimpl->decks[i].bpm > 0.0) {
+                    double effectiveBpm = pimpl->decks[i].bpm * pimpl->decks[i].rate;
+                    targetRate = qBound(0.25, effectiveBpm / self.bpm, 4.0);
+                    found = true;
+                    break;
+                }
             }
         }
-        pimpl->decks[deck - 1].rate = targetRate;
+        if (found) pimpl->decks[deck - 1].rate = targetRate;
     }
-    emit deckRateChanged(deck, targetRate);
+    if (found) emit deckRateChanged(deck, targetRate);
+    else emit errorOccurred(tr("Load a track and start another deck before syncing tempo."));
 }
 
 void MixxxIntegration::setCrossfader(float value)
 {
+    if (!std::isfinite(value)) return;
     value = qBound(-1.0f, value, 1.0f);
     {
         QMutexLocker locker(&pimpl->mutex);
@@ -740,22 +762,18 @@ float MixxxIntegration::crossfader() const
 void MixxxIntegration::setCue(int deck, bool enabled)
 {
     if (deck < 1 || deck > 4) return;
-    {
-        QMutexLocker locker(&pimpl->mutex);
-        pimpl->decks[deck - 1].cue = enabled;
-    }
-    emit cueChanged(deck, enabled);
+    if (enabled) emit errorOccurred(tr("Headphone cue output is not supported yet."));
 }
 
 bool MixxxIntegration::cue(int deck) const
 {
-    if (deck < 1 || deck > 4) return false;
-    QMutexLocker locker(&pimpl->mutex);
-    return pimpl->decks[deck - 1].cue;
+    Q_UNUSED(deck);
+    return false;
 }
 
 void MixxxIntegration::setMasterVolume(float volume)
 {
+    if (!std::isfinite(volume)) return;
     volume = qBound(0.0f, volume, 1.5f);
     {
         QMutexLocker locker(&pimpl->mutex);
@@ -910,6 +928,7 @@ void MixxxIntegration::setEffectBypass(int deck, int effectSlot, bool bypass)
 
 void MixxxIntegration::setEffectParameter(int deck, int effectSlot, const QString& param, float value)
 {
+    if (!std::isfinite(value)) return;
     if (deck < 1 || deck > 4 || effectSlot < 1 || effectSlot > 4)
         return;
     value = qBound(0.0f, value, 1.0f);
@@ -1013,8 +1032,10 @@ void MixxxIntegration::renderFrames(float* output, int frames, int outChannels, 
         return;
 
     std::vector<float> mixBuf(static_cast<size_t>(frames) * 2, 0.0f);
+    std::array<quint64, 4> endedVersions{};
+    const bool validSampleRate = std::isfinite(sampleRate) && sampleRate >= 1000.0 && sampleRate <= 768000.0;
 
-    {
+    if (validSampleRate) {
         QMutexLocker locker(&pimpl->mutex);
 
         // Equal-power crossfader gains: Decks 1 & 3 = A (left), Decks 2 & 4 = B (right)
@@ -1027,17 +1048,16 @@ void MixxxIntegration::renderFrames(float* output, int frames, int outChannels, 
             if (!d.playing || d.samples.empty())
                 continue;
 
-            int totalFrames = static_cast<int>(d.samples.size()) / d.channels;
-            if (totalFrames <= 1)
-                continue;
+            const size_t totalFrames = d.samples.size() / d.channels;
 
             float cfGain = (deckIdx % 2 == 0) ? gainA : gainB;
             float deckGain = d.volume * cfGain;
             double srRatio = (d.sampleRate > 0 && sampleRate > 0.0) ? (d.sampleRate / sampleRate) : 1.0;
             double step = d.rate * srRatio;
 
-            double loopStartFrame = d.loopStart * (totalFrames - 1);
-            double loopEndFrame = d.loopEnd * (totalFrames - 1);
+            const double loopStartFrame = d.loopStart * static_cast<double>(totalFrames);
+            const double loopEndFrame = d.loopEnd * static_cast<double>(totalFrames);
+            const double loopLength = loopEndFrame - loopStartFrame;
             for (auto& fx : d.effects) {
                 if (fx.enabled && fx.name == "Compressor") {
                     const double sr = std::isfinite(sampleRate) ? std::max(1.0, sampleRate) : 48000.0;
@@ -1047,21 +1067,13 @@ void MixxxIntegration::renderFrames(float* output, int frames, int outChannels, 
             }
 
             for (int f = 0; f < frames; ++f) {
-                if (d.framePos >= totalFrames - 1) {
-                    if (d.loopEnabled) {
-                        d.framePos = loopStartFrame;
-                    } else {
-                        d.playing = false;
-                        break;
-                    }
-                }
-                if (d.loopEnabled && d.framePos >= loopEndFrame) {
-                    d.framePos = loopStartFrame;
-                }
+                if (d.loopEnabled && d.framePos >= loopEndFrame)
+                    d.framePos = loopStartFrame + std::fmod(d.framePos - loopStartFrame, loopLength);
+                if (d.framePos >= static_cast<double>(totalFrames)) break;
 
-                int idx0 = static_cast<int>(d.framePos);
-                int idx1 = std::min(idx0 + 1, totalFrames - 1);
-                float frac = static_cast<float>(d.framePos - idx0);
+                const size_t idx0 = static_cast<size_t>(d.framePos);
+                const size_t idx1 = std::min(idx0 + 1, totalFrames - 1);
+                const float frac = static_cast<float>(d.framePos - idx0);
 
                 float sL = d.samples[static_cast<size_t>(idx0) * 2] * (1.0f - frac)
                          + d.samples[static_cast<size_t>(idx1) * 2] * frac;
@@ -1150,6 +1162,13 @@ void MixxxIntegration::renderFrames(float* output, int frames, int outChannels, 
                 mixBuf[static_cast<size_t>(f) * 2 + 1] += sR * deckGain;
 
                 d.framePos += step;
+                if (d.loopEnabled && d.framePos >= loopEndFrame)
+                    d.framePos = loopStartFrame + std::fmod(d.framePos - loopStartFrame, loopLength);
+            }
+            if (!d.loopEnabled && d.framePos >= static_cast<double>(totalFrames)) {
+                d.framePos = static_cast<double>(totalFrames);
+                d.playing = false;
+                endedVersions[deckIdx] = ++d.transportVersion;
             }
         }
 
@@ -1174,6 +1193,24 @@ void MixxxIntegration::renderFrames(float* output, int frames, int outChannels, 
         pimpl->levelR.store(static_cast<float>(std::sqrt(sumR / frames)), std::memory_order_relaxed);
     }
 
+    for (int deckIdx = 0; deckIdx < 4; ++deckIdx) {
+        const quint64 version = endedVersions[deckIdx];
+        if (!version) continue;
+        QMetaObject::invokeMethod(this, [this, deckIdx, version]() {
+            double pos;
+            {
+                QMutexLocker locker(&pimpl->mutex);
+                const auto& d = pimpl->decks[deckIdx];
+                if (d.transportVersion != version || d.playing) return;
+                const double total = static_cast<double>(d.samples.size() / d.channels);
+                pos = total > 0 ? std::clamp(d.framePos / total, 0.0, 1.0) : 0.0;
+                pimpl->lastPosEmit[deckIdx] = pos;
+            }
+            emit deckPositionChanged(deckIdx + 1, pos);
+            emit deckPlayingChanged(deckIdx + 1, false);
+        }, Qt::QueuedConnection);
+    }
+
     // Write master recording if active. Notify on the owning thread, never
     // invoke UI slots from the PortAudio callback or while holding the mutex.
     QString recordError;
@@ -1181,7 +1218,7 @@ void MixxxIntegration::renderFrames(float* output, int frames, int outChannels, 
     {
         QMutexLocker recLock(&pimpl->recordMutex);
         if (pimpl->recording && pimpl->encoder.isOpen()) {
-            if (!std::isfinite(sampleRate) || std::abs(sampleRate - pimpl->recordingSampleRate) > 0.5)
+            if (!validSampleRate || std::abs(sampleRate - pimpl->recordingSampleRate) > 0.5)
                 recordError = tr("Audio device sample rate changed during recording.");
             else if (!pimpl->encoder.writeFrames(mixBuf.data(), frames))
                 recordError = pimpl->encoder.lastError();

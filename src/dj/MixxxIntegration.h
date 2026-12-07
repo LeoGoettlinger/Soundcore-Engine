@@ -54,7 +54,7 @@ public:
     void setHotcue(int deck, int hotcue, double position);
     void clearHotcue(int deck, int hotcue);
     double hotcuePosition(int deck, int hotcue) const;
-    void setLoop(int deck, bool enabled, double start, double end);
+    bool setLoop(int deck, bool enabled, double start, double end);
     void syncDeck(int deck);
 
     // Crossfader

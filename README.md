@@ -7,8 +7,8 @@ A unified Linux desktop application combining a **4-deck DJ mixing engine** and 
 ## Features
 
 ### DJ Mode
-- 4-deck mixing with FFmpeg multi-format decoding, waveform rendering, BPM estimation, tempo/pitch control, and sync
-- Per-deck 3-band EQ (Low / Mid / High), filter, gain, 8 hotcues, loops, and crossfader assignment
+- 4-deck mixing with FFmpeg multi-format decoding, waveform rendering, BPM estimation, linked tempo/pitch control, and tempo-only sync (no beat alignment)
+- Per-deck 3-band EQ (Low / Mid / High), filter, gain, 8 hotcues, loops, and fixed crossfader assignment (decks 1/3 left, 2/4 right)
 - 4 per-deck FX slots with bypass toggles, effect selection, and parameter sliders (`Mix`, `Depth`, `Rate`, `Feedback`); the Master tab provides quick controls, not a master FX bus
 - Master mix recording to WAV/FLAC/MP3/OGG/M4A/AIFF
 - Local music library scanner and crate/browser integration
@@ -136,7 +136,7 @@ Configurable sections in **Settings**:
 
 ## Limitations and Mixcast 4 mapping
 
-- Live broadcasting and DJ controller mappings are not implemented. The Live Stream button is disabled; the application does not report a broadcast as active.
+- Live broadcasting, separate headphone cue output and DJ controller mappings are not implemented. The Live Stream button is disabled; the application does not report a broadcast as active.
 - Clip splitting and joining are not implemented. Existing cut/paste and effects modify track samples and are undoable, not non-destructive clip edits.
 - Native Audacity project files cannot be opened or saved. Older Soundcore files that used the `.aup3` extension are supported only when they match Soundcore's own schema.
 - Project and device sample rates must match during recording/playback; mismatches stop transport with an error. Export resampling is supported.

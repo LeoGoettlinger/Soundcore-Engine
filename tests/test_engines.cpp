@@ -28,6 +28,7 @@
 #include "streaming/tidal/TidalManager.h"
 #include "ui/StreamingBrowser.h"
 #include "ui/DjModeWidget.h"
+#include "ui/DeckWidget.h"
 #include "ui/MainWindow.h"
 #include "ui/RecordModeWidget.h"
 #include "ui/TrackHeaderWidget.h"
@@ -85,6 +86,7 @@ private slots:
     void testDecoderErrorsAndResampling();
     void testAudioEncoderFinalization();
     void testMixxxDjEngine();
+    void testDjTransportAndUi();
     void testUnsupportedOperationsAndCompressor();
     void testAudacityRecordingAndSqliteRoundTrip();
     void testProjectSafety();
@@ -425,6 +427,111 @@ void SoundcoreTests::testMixxxDjEngine()
     QVERIFY(recs[0].endsWith("mix_rec.wav"));
     QCOMPARE(dj.getPlaylistTracks("Recently Added").size(), 2);
 
+    dj.shutdown();
+}
+
+void SoundcoreTests::testDjTransportAndUi()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    // A short, constant signal makes the last frame observable.
+    const QString path = dir.filePath("short.wav");
+    const std::vector<float> samples(1000 * 2, 0.4f);
+    QVERIFY(AudioEncoder::encodeBuffer(path, "WAV", samples, 48000, 2, 16));
+    MixxxIntegration dj;
+    QVERIFY(dj.initialize());
+    DjModeWidget ui(&dj);
+    const auto decks = ui.findChildren<DeckWidget*>();
+    QCOMPARE(decks.size(), 4);
+    auto* play = decks[0]->findChild<QPushButton*>("deckPlay");
+    auto* loop = decks[0]->findChild<QPushButton*>("deckLoop");
+    auto* cue = decks[0]->findChild<QPushButton*>("deckCue");
+    auto* pitch = decks[0]->findChild<QSlider*>("deckPitch");
+    QVERIFY(play && loop && cue && pitch);
+    play->click();
+    QVERIFY(!play->isChecked());
+    QVERIFY(!dj.isPlaying(1));
+    loop->click();
+    QVERIFY(!loop->isChecked());
+    QVERIFY(!cue->isEnabled());
+    QSignalSpy errors(&dj, &MixxxIntegration::errorOccurred);
+    dj.setCue(1, true);
+    QVERIFY(!dj.cue(1));
+    QCOMPARE(errors.size(), 1);
+
+    QVERIFY(dj.loadTrack(1, path));
+    dj.setCrossfader(-1.0f);
+    dj.setVolume(1, 1.0f);
+    dj.setMasterVolume(1.0f);
+    dj.setRate(1, 1.25);
+    QCOMPARE(pitch->value(), 25);
+    dj.setPosition(1, 0.5);
+    QVERIFY(std::abs(dj.position(1) - 0.5) < 1e-10);
+    dj.setPosition(1, std::numeric_limits<double>::quiet_NaN());
+    dj.setRate(1, std::numeric_limits<double>::quiet_NaN());
+    QVERIFY(std::abs(dj.position(1) - 0.5) < 1e-10);
+    QCOMPARE(dj.rate(1), 1.25);
+    // No reference deck means SYNC must not silently reset the pitch.
+    QSignalSpy rateChanges(&dj, &MixxxIntegration::deckRateChanged);
+    dj.syncDeck(1);
+    QCOMPARE(dj.rate(1), 1.25);
+    QCOMPARE(rateChanges.size(), 0);
+    QVERIFY(dj.loadTrack(2, path));
+    dj.setRate(2, 1.7);
+    dj.play(2);
+    dj.syncDeck(1);
+    QVERIFY(std::abs(dj.rate(1) - 1.7) < 0.0001);
+    QCOMPARE(pitch->value(), 70);
+    bool bpmUpdated = false;
+    for (auto* label : decks[0]->findChildren<QLabel*>())
+        if (label->text() == "BPM: 204.0") bpmUpdated = true;
+    QVERIFY(bpmUpdated);
+    dj.stop(2);
+
+    // Wrap fractional-rate loops without losing the overshoot on each cycle.
+    dj.setRate(1, 1.7);
+    dj.setPosition(1, 0.2);
+    QVERIFY(dj.setLoop(1, true, 0.2, 0.206));
+    dj.play(1);
+    std::vector<float> out(5 * 2);
+    dj.renderFrames(out.data(), 5, 2, 48000);
+    QVERIFY(std::abs(dj.position(1) - 0.2025) < 1e-8);
+    QVERIFY(dj.setLoop(1, false, 0.0, 0.0));
+    QVERIFY(!dj.setLoop(1, true, 1.0, 1.0));
+    const double beforeInvalidRate = dj.position(1);
+    std::fill(out.begin(), out.end(), 0.0f);
+    dj.renderFrames(out.data(), 5, 2, std::numeric_limits<double>::quiet_NaN());
+    QCOMPARE(dj.position(1), beforeInvalidRate);
+    QVERIFY(std::all_of(out.cbegin(), out.cend(), [](float x) { return x == 0.0f; }));
+    dj.stop(1);
+
+    // The final sample is rendered, position reaches exactly 100%, and the
+    // transport sends a stop notification even for very short tracks.
+    dj.setRate(1, 1.0);
+    QSignalSpy stopped(&dj, &MixxxIntegration::deckPlayingChanged);
+    QSignalSpy positions(&dj, &MixxxIntegration::deckPositionChanged);
+    dj.play(1);
+    std::vector<float> full(1000 * 2);
+    dj.renderFrames(full.data(), 1000, 2, 48000);
+    QVERIFY(!dj.isPlaying(1));
+    QVERIFY(std::abs(full[1998]) > 0.05f);
+    QCOMPARE(dj.position(1), 1.0);
+    QTRY_VERIFY(!play->isChecked());
+    QCOMPARE(stopped.last()[0].toInt(), 1);
+    QCOMPARE(stopped.last()[1].toBool(), false);
+    QCOMPARE(positions.last()[1].toDouble(), 1.0);
+
+    // A stale queued end event must not stop a newly restarted deck.
+    stopped.clear();
+    dj.play(1);
+    dj.renderFrames(full.data(), 1000, 2, 48000);
+    dj.play(1);
+    QVERIFY(dj.isPlaying(1));
+    QCoreApplication::processEvents();
+    QVERIFY(play->isChecked());
+    for (const auto& event : stopped)
+        QVERIFY(event[0].toInt() != 1 || event[1].toBool());
+    dj.stop(1);
     dj.shutdown();
 }
 

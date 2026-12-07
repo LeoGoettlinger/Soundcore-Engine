@@ -7,10 +7,12 @@
 #include <QLabel>
 #include <QPushButton>
 #include <QSlider>
+#include <QSignalBlocker>
 #include <QStandardPaths>
 #include <QStyle>
 #include <QVBoxLayout>
 #include <QDebug>
+#include <cmath>
 
 DeckWidget::DeckWidget(int deckNumber, MixxxIntegration* mixxx, QWidget* parent)
     : QWidget(parent), m_deckNumber(deckNumber), m_mixxx(mixxx)
@@ -83,6 +85,18 @@ void DeckWidget::setBpm(double bpm)
     if (m_bpmLabel) m_bpmLabel->setText(QString("BPM: %1").arg(bpm, 0, 'f', 1));
 }
 
+void DeckWidget::setRate(double rate)
+{
+    if (!std::isfinite(rate)) return;
+    const double percent = (rate - 1.0) * 100.0;
+    if (m_pitchSlider) {
+        const QSignalBlocker blocker(m_pitchSlider);
+        m_pitchSlider->setValue(qRound(percent));
+    }
+    if (m_pitchLabel)
+        m_pitchLabel->setText(QString("%1%2%").arg(percent >= 0 ? "+" : "").arg(percent, 0, 'f', 1));
+}
+
 void DeckWidget::setKey(const QString& key)
 {
     if (m_keyLabel) m_keyLabel->setText(QString("Key: %1").arg(key));
@@ -138,6 +152,7 @@ void DeckWidget::setupUi()
     transportLayout->setSpacing(4);
 
     m_playButton = new QPushButton();
+    m_playButton->setObjectName("deckPlay");
     m_playButton->setIcon(style()->standardIcon(QStyle::SP_MediaPlay));
     m_playButton->setFixedSize(36, 32);
     m_playButton->setCheckable(true);
@@ -145,8 +160,11 @@ void DeckWidget::setupUi()
     transportLayout->addWidget(m_playButton);
 
     m_cueButton = new QPushButton("CUE");
+    m_cueButton->setObjectName("deckCue");
     m_cueButton->setFixedSize(44, 32);
     m_cueButton->setCheckable(true);
+    m_cueButton->setEnabled(false);
+    m_cueButton->setToolTip(tr("Separate headphone cue output is not supported yet."));
     m_cueButton->setStyleSheet("QPushButton { background: #2a2a2a; border: 1px solid #444; color: #fff; border-radius: 3px; }"
                                "QPushButton:checked { background: #ffaa00; color: #000; }");
     connect(m_cueButton, &QPushButton::clicked, this, &DeckWidget::onCueClicked);
@@ -156,19 +174,24 @@ void DeckWidget::setupUi()
     m_syncButton->setFixedSize(46, 32);
     m_syncButton->setStyleSheet("QPushButton { background: #2a2a2a; border: 1px solid #444; color: #fff; border-radius: 3px; }"
                                 "QPushButton:pressed { background: #0088ff; }");
+    m_syncButton->setToolTip(tr("Match tempo to another playing deck; beat alignment is not supported."));
     connect(m_syncButton, &QPushButton::clicked, this, &DeckWidget::onSyncClicked);
     transportLayout->addWidget(m_syncButton);
 
     m_loopButton = new QPushButton("LOOP", this);
+    m_loopButton->setObjectName("deckLoop");
     m_loopButton->setFixedSize(46, 32);
     m_loopButton->setCheckable(true);
     m_loopButton->setStyleSheet("QPushButton { background: #2a2a2a; border: 1px solid #444; color: #fff; border-radius: 3px; }"
                                 "QPushButton:checked { background: #00aa88; color: #fff; }");
+    m_loopButton->setToolTip(tr("Loop the next 4% of the track, up to its end."));
     connect(m_loopButton, &QPushButton::toggled, this, [this](bool on) {
-        if (!m_mixxx) return;
-        double pos = m_mixxx->position(m_deckNumber);
+        double pos = m_mixxx ? m_mixxx->position(m_deckNumber) : 0.0;
         double end = std::min(1.0, pos + 0.04);
-        m_mixxx->setLoop(m_deckNumber, on, pos, end);
+        if (!m_mixxx || !m_mixxx->setLoop(m_deckNumber, on, pos, end)) {
+            const QSignalBlocker blocker(m_loopButton);
+            m_loopButton->setChecked(false);
+        }
     });
     transportLayout->addWidget(m_loopButton);
 
@@ -185,6 +208,7 @@ void DeckWidget::setupUi()
                                           "QPushButton:pressed { background: #ff6600; }");
         int cueNum = i + 1;
         connect(m_hotcueButtons[i], &QPushButton::clicked, this, [this, cueNum, i]() {
+            if (!m_mixxx || !m_mixxx->isDeckLoaded(m_deckNumber)) return;
             emit hotcueTriggered(cueNum);
             m_hotcueButtons[i]->setStyleSheet("QPushButton { background: #d95f02; border: 1px solid #ff8800; color: #fff; border-radius: 3px; font-size: 10px; }");
         });
@@ -219,7 +243,10 @@ void DeckWidget::setupUi()
         stripsLayout->addLayout(col);
     };
 
-    addVSlider("PITCH", m_pitchSlider, -50, 50, 0, &m_pitchLabel);
+    addVSlider("PITCH", m_pitchSlider, -75, 300, 0, &m_pitchLabel);
+    m_pitchSlider->setObjectName("deckPitch");
+    m_pitchSlider->setToolTip(tr("Playback speed and pitch change together."));
+    setRate(m_mixxx ? m_mixxx->rate(m_deckNumber) : 1.0);
     connect(m_pitchSlider, &QSlider::valueChanged, this, &DeckWidget::onPitchChanged);
 
     addVSlider("VOL", m_volumeSlider, 0, 100, 80);

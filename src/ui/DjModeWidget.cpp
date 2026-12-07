@@ -28,6 +28,11 @@ DjModeWidget::DjModeWidget(MixxxIntegration* mixxx, QWidget* parent)
         connect(m_mixxx, &MixxxIntegration::deckLoaded, this, &DjModeWidget::onMixxxDeckLoaded);
         connect(m_mixxx, &MixxxIntegration::deckPlayingChanged, this, &DjModeWidget::onMixxxDeckPlayingChanged);
         connect(m_mixxx, &MixxxIntegration::deckPositionChanged, this, &DjModeWidget::onMixxxDeckPositionChanged);
+        connect(m_mixxx, &MixxxIntegration::deckRateChanged, this, [this](int deck, double rate) {
+            if (deck < 1 || deck > 4 || !m_deckWidgets[deck - 1]) return;
+            m_deckWidgets[deck - 1]->setRate(rate);
+            if (m_mixxx->isDeckLoaded(deck)) m_deckWidgets[deck - 1]->setBpm(m_mixxx->estimatedBpm(deck) * rate);
+        });
         connect(m_mixxx, &MixxxIntegration::crossfaderChanged, this, &DjModeWidget::onMixxxCrossfaderChanged);
         connect(m_mixxx, &MixxxIntegration::masterVolumeChanged, this, [this](float v) {
             if (m_masterVolume) {
@@ -116,6 +121,7 @@ void DjModeWidget::setupDeckWidgets()
         connect(m_deckWidgets[i], &DeckWidget::playRequested, this, [this, i](bool play) {
             m_lastActiveDeck = i + 1;
             if (m_mixxx) play ? m_mixxx->play(i + 1) : m_mixxx->pause(i + 1);
+            m_deckWidgets[i]->setPlaying(m_mixxx && m_mixxx->isPlaying(i + 1));
         });
         connect(m_deckWidgets[i], &DeckWidget::cueRequested, this, [this, i](bool cue) {
             if (m_mixxx) m_mixxx->setCue(i + 1, cue);
@@ -123,8 +129,6 @@ void DjModeWidget::setupDeckWidgets()
         connect(m_deckWidgets[i], &DeckWidget::syncRequested, this, [this, i]() {
             if (m_mixxx) {
                 m_mixxx->syncDeck(i + 1);
-                double effectiveBpm = m_mixxx->estimatedBpm(i + 1) * m_mixxx->rate(i + 1);
-                m_deckWidgets[i]->setBpm(effectiveBpm);
             }
         });
         connect(m_deckWidgets[i], &DeckWidget::volumeChanged, this, [this, i](float vol) {
@@ -133,8 +137,6 @@ void DjModeWidget::setupDeckWidgets()
         connect(m_deckWidgets[i], &DeckWidget::pitchChanged, this, [this, i](double pitch) {
             if (m_mixxx) {
                 m_mixxx->setRate(i + 1, pitch);
-                double effectiveBpm = m_mixxx->estimatedBpm(i + 1) * pitch;
-                m_deckWidgets[i]->setBpm(effectiveBpm);
             }
         });
         connect(m_deckWidgets[i], &DeckWidget::eqChanged, this, [this, i](float h, float m, float l) {
@@ -321,7 +323,8 @@ void DjModeWidget::onMixxxDeckLoaded(int deck, const QString& path)
         if (m_mixxx) {
             auto peaks = m_mixxx->waveformPeaks(deck, 600);
             m_deckWidgets[deck - 1]->setWaveformPeaks(peaks);
-            m_deckWidgets[deck - 1]->setBpm(m_mixxx->estimatedBpm(deck));
+            m_deckWidgets[deck - 1]->setBpm(m_mixxx->estimatedBpm(deck) * m_mixxx->rate(deck));
+            m_deckWidgets[deck - 1]->setRate(m_mixxx->rate(deck));
             if (m_mainWaveform) {
                 m_mainWaveform->setWaveformData(peaks);
                 m_mainWaveform->setPlayheadPosition(0.0);
