@@ -82,6 +82,7 @@ class SoundcoreTests : public QObject
 
 private slots:
     void testAudioEncodeDecodeRoundTrip();
+    void testDecoderErrorsAndResampling();
     void testAudioEncoderFinalization();
     void testMixxxDjEngine();
     void testUnsupportedOperationsAndCompressor();
@@ -186,6 +187,97 @@ void SoundcoreTests::testAudioEncodeDecodeRoundTrip()
     float maxPeak = 0.0f;
     for (float p : peaks) maxPeak = std::max(maxPeak, std::abs(p));
     QVERIFY(maxPeak > 0.4f);
+}
+
+void SoundcoreTests::testDecoderErrorsAndResampling()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const auto source = makeSineStereo(44100, 1.0, 440.0);
+    int testedFormats = 0;
+    for (const auto& format : QStringList{"WAV", "FLAC", "MP3", "OGG", "M4A"}) {
+        const QString path = dir.filePath("valid." + format.toLower());
+        QString error;
+        if (!AudioEncoder::encodeBuffer(path, format, source, 44100, 2, 16, &error))
+            continue; // The FFmpeg build may not provide every optional encoder.
+        const auto decoded = AudioDecoder::decodeFile(path, 48000, 2);
+        QVERIFY2(decoded.valid, qPrintable(format + ": " + decoded.error));
+        QVERIFY(decoded.error.isEmpty());
+        QCOMPARE(decoded.samples.size() % 2, size_t(0));
+        QVERIFY(std::abs(decoded.durationSeconds - 1.0) < 0.08);
+        QVERIFY(std::all_of(decoded.samples.cbegin(), decoded.samples.cend(), [](float x) { return std::isfinite(x); }));
+        if (format == "WAV" || format == "FLAC")
+            QVERIFY(std::abs(static_cast<long long>(decoded.samples.size() / 2) - 48000) <= 2);
+        ++testedFormats;
+    }
+    QVERIFY(testedFormats >= 2);
+
+    // FLAC's frame CRC exposes a damaged packet after valid earlier audio.
+    std::vector<float> noise(44100 * 4);
+    quint32 rng = 0x12345678;
+    for (auto& sample : noise) {
+        rng = rng * 1664525u + 1013904223u;
+        sample = (static_cast<int>((rng >> 16) & 0xffff) - 32768) / 40960.0f;
+    }
+    const QString good = dir.filePath("good.flac");
+    const QString corrupt = dir.filePath("corrupt.flac");
+    QString error;
+    QVERIFY2(AudioEncoder::encodeBuffer(good, "FLAC", noise, 44100, 2, 16, &error), qPrintable(error));
+    QFile f(good);
+    QVERIFY(f.open(QIODevice::ReadOnly));
+    QByteArray bytes = f.readAll();
+    f.close();
+    QVERIFY(bytes.size() > 16000);
+    bytes[bytes.size() / 2] = static_cast<char>(bytes[bytes.size() / 2] ^ 0x55);
+    QFile damaged(corrupt);
+    QVERIFY(damaged.open(QIODevice::WriteOnly));
+    QCOMPARE(damaged.write(bytes), static_cast<qint64>(bytes.size()));
+    damaged.close();
+    const auto invalid = AudioDecoder::decodeFile(corrupt, 44100, 2);
+    QVERIFY2(!invalid.valid, "CRC-corrupted FLAC was accepted");
+    QVERIFY(!invalid.error.isEmpty());
+    QVERIFY(invalid.samples.empty());
+
+    // Failed imports must not replace the deck or modify the project.
+    MixxxIntegration dj;
+    QVERIFY(dj.initialize());
+    QVERIFY(dj.loadTrack(1, good));
+    const auto previousPath = dj.trackPath(1);
+    QVERIFY(!dj.loadTrack(1, corrupt));
+    QCOMPARE(dj.trackPath(1), previousPath);
+    QVERIFY(dj.isDeckLoaded(1));
+    dj.shutdown();
+    AudacityIntegration rec;
+    QVERIFY(rec.initialize());
+    QVERIFY(rec.importAudio(0, good));
+    const auto before = rec.getWaveformData(0, 0, 512);
+    QVERIFY(rec.saveProject(dir.filePath("recording.sceproj")));
+    QVERIFY(!rec.importAudio(0, corrupt));
+    QCOMPARE(rec.getWaveformData(0, 0, 512), before);
+    QVERIFY(!rec.isProjectModified());
+    rec.shutdown();
+
+    // A floating-point WAV containing NaN is not safe for either engine.
+    const QString floatPath = dir.filePath("float.wav");
+    QVERIFY2(AudioEncoder::encodeBuffer(floatPath, "WAV", source, 44100, 2, 32, &error), qPrintable(error));
+    QFile floatFile(floatPath);
+    QVERIFY(floatFile.open(QIODevice::ReadWrite));
+    QByteArray wav = floatFile.readAll();
+    const qsizetype dataOffset = wav.indexOf("data", 12);
+    QVERIFY(dataOffset >= 0 && dataOffset + 12 <= wav.size());
+    // WAV PCM float is little endian: quiet NaN = 0x7fc00000.
+    wav[dataOffset + 8] = 0;
+    wav[dataOffset + 9] = 0;
+    wav[dataOffset + 10] = static_cast<char>(0xc0);
+    wav[dataOffset + 11] = static_cast<char>(0x7f);
+    QVERIFY(floatFile.resize(0));
+    QVERIFY(floatFile.seek(0));
+    QCOMPARE(floatFile.write(wav), static_cast<qint64>(wav.size()));
+    floatFile.close();
+    const auto invalidFloat = AudioDecoder::decodeFile(floatPath, 44100, 2);
+    QVERIFY(!invalidFloat.valid);
+    QVERIFY(!invalidFloat.error.isEmpty());
+    QVERIFY(invalidFloat.samples.empty());
 }
 
 void SoundcoreTests::testAudioEncoderFinalization()

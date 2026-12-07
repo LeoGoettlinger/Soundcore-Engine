@@ -3,6 +3,10 @@
 #include <QDebug>
 #include <algorithm>
 #include <cmath>
+#include <cerrno>
+#include <limits>
+#include <new>
+#include <stdexcept>
 
 extern "C" {
 #include <libavformat/avformat.h>
@@ -127,6 +131,9 @@ AudioDecoder::DecodedAudio AudioDecoder::decodeFile(const QString& filePath, int
         return result;
     }
 
+    // Treat detectable bitstream/checksum corruption as an error rather than
+    // silently returning a partial file to the DJ or recording project.
+    codecCtx->err_recognition |= AV_EF_CRCCHECK | AV_EF_EXPLODE;
     if ((ret = avcodec_open2(codecCtx, codec, nullptr)) < 0) {
         result.error = QString("Failed to open codec: %1").arg(avErrStr(ret));
         avcodec_free_context(&codecCtx);
@@ -136,12 +143,24 @@ AudioDecoder::DecodedAudio AudioDecoder::decodeFile(const QString& filePath, int
 
     extractMetadata(fmtCtx, filePath, result);
     result.sourceSampleRate = codecCtx->sample_rate;
+    if (codecCtx->sample_rate <= 0 || codecCtx->sample_rate > 768000 || codecCtx->sample_fmt == AV_SAMPLE_FMT_NONE) {
+        result.error = "Invalid source audio format";
+        avcodec_free_context(&codecCtx);
+        avformat_close_input(&fmtCtx);
+        return result;
+    }
 
     SwrContext* swrCtx = nullptr;
 #if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 28, 100)
     AVChannelLayout inLayout{};
     if (codecCtx->ch_layout.nb_channels > 0) {
-        av_channel_layout_copy(&inLayout, &codecCtx->ch_layout);
+        ret = av_channel_layout_copy(&inLayout, &codecCtx->ch_layout);
+        if (ret < 0) {
+            result.error = QString("Failed to copy channel layout: %1").arg(avErrStr(ret));
+            avcodec_free_context(&codecCtx);
+            avformat_close_input(&fmtCtx);
+            return result;
+        }
     } else {
         av_channel_layout_default(&inLayout, 2);
     }
@@ -177,62 +196,126 @@ AudioDecoder::DecodedAudio AudioDecoder::decodeFile(const QString& filePath, int
         return result;
     }
 
-    // Reserve approximate sample buffer if duration known
-    if (result.durationSeconds > 0.0 && result.durationSeconds < 3600.0) {
-        size_t estSamples = static_cast<size_t>(result.durationSeconds * targetSampleRate) * targetChannels;
-        result.samples.reserve(estSamples + targetSampleRate * targetChannels);
-    }
-
     AVPacket* pkt = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
+    bool ok = pkt && frame;
+    if (!ok) result.error = "Failed to allocate decoder buffers";
 
-    auto drainFrame = [&](AVFrame* f) {
-        int outSamples = av_rescale_rnd(
-            swr_get_delay(swrCtx, codecCtx->sample_rate) + f->nb_samples,
-            targetSampleRate, codecCtx->sample_rate, AV_ROUND_UP);
-        if (outSamples <= 0)
+    auto fail = [&](const QString& message, int code) {
+        if (result.error.isEmpty())
+            result.error = code < 0 ? QString("%1: %2").arg(message, avErrStr(code)) : message;
+        ok = false;
+    };
+    auto append = [&](const std::vector<float>& samples, int frames) {
+        const size_t count = static_cast<size_t>(frames) * static_cast<size_t>(targetChannels);
+        if (count > result.samples.max_size() - result.samples.size()) {
+            fail("Decoded audio is too large", 0);
             return;
-
-        std::vector<float> tmp(static_cast<size_t>(outSamples) * targetChannels);
-        uint8_t* outPtr[1] = { reinterpret_cast<uint8_t*>(tmp.data()) };
-        int converted = swr_convert(swrCtx, outPtr, outSamples,
-                                    const_cast<const uint8_t**>(f->extended_data), f->nb_samples);
-        if (converted > 0) {
-            result.samples.insert(result.samples.end(), tmp.begin(),
-                                  tmp.begin() + static_cast<size_t>(converted) * targetChannels);
         }
+        if (!std::all_of(samples.begin(), samples.begin() + count, [](float v) { return std::isfinite(v); })) {
+            fail("Decoded audio contains non-finite samples", 0);
+            return;
+        }
+        result.samples.insert(result.samples.end(), samples.begin(), samples.begin() + count);
+    };
+    auto convertFrame = [&](AVFrame* f) {
+        if ((f->flags & AV_FRAME_FLAG_CORRUPT) || f->decode_error_flags || f->nb_samples < 0 ||
+            (f->sample_rate > 0 && f->sample_rate != codecCtx->sample_rate) || f->format != codecCtx->sample_fmt) {
+            fail("Corrupt audio frame or unsupported format change", 0);
+            return;
+        }
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 28, 100)
+        if (f->ch_layout.nb_channels > 0 && f->ch_layout.nb_channels != result.sourceChannels) {
+#else
+        if (f->channels > 0 && f->channels != result.sourceChannels) {
+#endif
+            fail("Unsupported channel count change", 0);
+            return;
+        }
+        if (f->nb_samples == 0) return;
+        const int64_t delay = swr_get_delay(swrCtx, codecCtx->sample_rate);
+        if (delay < 0 || delay > std::numeric_limits<int64_t>::max() - f->nb_samples) {
+            fail("Invalid resampler delay", 0);
+            return;
+        }
+        const int64_t capacity = av_rescale_rnd(delay + f->nb_samples, targetSampleRate,
+                                                codecCtx->sample_rate, AV_ROUND_UP);
+        if (capacity <= 0 || capacity > std::numeric_limits<int>::max() ||
+            static_cast<uint64_t>(capacity) > std::vector<float>().max_size() / targetChannels) {
+            fail("Invalid resampler output size", 0);
+            return;
+        }
+        std::vector<float> tmp(static_cast<size_t>(capacity) * targetChannels);
+        uint8_t* outPtr[1] = {reinterpret_cast<uint8_t*>(tmp.data())};
+        const int converted = swr_convert(swrCtx, outPtr, static_cast<int>(capacity),
+                                          const_cast<const uint8_t**>(f->extended_data), f->nb_samples);
+        if (converted < 0) fail("Audio resampling failed", converted);
+        else append(tmp, converted);
+    };
+    // Returns the decoder's terminal status (EAGAIN or EOF) after draining.
+    auto receiveFrames = [&]() -> int {
+        int status;
+        while (ok && (status = avcodec_receive_frame(codecCtx, frame)) == 0) {
+            convertFrame(frame);
+            av_frame_unref(frame);
+        }
+        if (!ok) return AVERROR_INVALIDDATA;
+        if (status != AVERROR(EAGAIN) && status != AVERROR_EOF)
+            fail("Audio decoding failed", status);
+        return status;
     };
 
-    while (av_read_frame(fmtCtx, pkt) >= 0) {
-        if (pkt->stream_index == audioStreamIdx) {
-            if (avcodec_send_packet(codecCtx, pkt) >= 0) {
-                while (avcodec_receive_frame(codecCtx, frame) >= 0) {
-                    drainFrame(frame);
-                    av_frame_unref(frame);
+    try {
+        while (ok && (ret = av_read_frame(fmtCtx, pkt)) >= 0) {
+            if (pkt->stream_index == audioStreamIdx) {
+                if (pkt->flags & AV_PKT_FLAG_CORRUPT) {
+                    fail("Audio packet is corrupt or truncated", 0);
+                } else {
+                    int sent = avcodec_send_packet(codecCtx, pkt);
+                    if (sent == AVERROR(EAGAIN)) {
+                        const int drained = receiveFrames();
+                        if (ok && drained == AVERROR(EAGAIN)) sent = avcodec_send_packet(codecCtx, pkt);
+                        else if (ok) fail("Decoder ended before accepting audio packet", 0);
+                    }
+                    if (ok && sent < 0) fail("Failed to submit audio packet", sent);
+                    if (ok && receiveFrames() == AVERROR_EOF)
+                        fail("Decoder ended before the input stream", 0);
                 }
             }
+            av_packet_unref(pkt);
         }
-        av_packet_unref(pkt);
-    }
+        if (ok && ret != AVERROR_EOF) fail("Failed to read audio input", ret);
+        // Some demuxers return EOF even after the underlying I/O has failed.
+        if (ok && fmtCtx->pb && fmtCtx->pb->error < 0 && fmtCtx->pb->error != AVERROR_EOF)
+            fail("Audio input I/O failed", fmtCtx->pb->error);
 
-    // Flush decoder
-    avcodec_send_packet(codecCtx, nullptr);
-    while (avcodec_receive_frame(codecCtx, frame) >= 0) {
-        drainFrame(frame);
-        av_frame_unref(frame);
-    }
-
-    // Flush resampler
-    while (true) {
-        int delayed = swr_get_delay(swrCtx, targetSampleRate);
-        if (delayed <= 0) break;
-        int outSamples = std::max(delayed, 1024);
-        std::vector<float> tmp(static_cast<size_t>(outSamples) * targetChannels);
-        uint8_t* outPtr[1] = { reinterpret_cast<uint8_t*>(tmp.data()) };
-        int converted = swr_convert(swrCtx, outPtr, outSamples, nullptr, 0);
-        if (converted <= 0) break;
-        result.samples.insert(result.samples.end(), tmp.begin(),
-                              tmp.begin() + static_cast<size_t>(converted) * targetChannels);
+        if (ok) {
+            int sent = avcodec_send_packet(codecCtx, nullptr);
+            if (sent == AVERROR(EAGAIN)) {
+                const int drained = receiveFrames();
+                if (ok && drained == AVERROR(EAGAIN)) sent = avcodec_send_packet(codecCtx, nullptr);
+                else if (ok && drained == AVERROR_EOF) sent = AVERROR_EOF;
+            }
+            if (ok && sent < 0 && sent != AVERROR_EOF) fail("Failed to flush audio decoder", sent);
+            if (ok && sent != AVERROR_EOF && receiveFrames() != AVERROR_EOF && ok)
+                fail("Audio decoder did not finish flushing", 0);
+        }
+        if (ok) {
+            // Drain until swr_convert returns zero; get_delay can round to zero
+            // while the converter still has an output sample buffered.
+            std::vector<float> tmp(static_cast<size_t>(4096) * targetChannels);
+            uint8_t* outPtr[1] = {reinterpret_cast<uint8_t*>(tmp.data())};
+            while (ok) {
+                const int converted = swr_convert(swrCtx, outPtr, 4096, nullptr, 0);
+                if (converted < 0) { fail("Failed to flush audio resampler", converted); break; }
+                if (converted == 0) break;
+                append(tmp, converted);
+            }
+        }
+    } catch (const std::bad_alloc&) {
+        fail("Not enough memory to decode audio", 0);
+    } catch (const std::length_error&) {
+        fail("Decoded audio is too large", 0);
     }
 
     av_frame_free(&frame);
@@ -241,7 +324,9 @@ AudioDecoder::DecodedAudio AudioDecoder::decodeFile(const QString& filePath, int
     avcodec_free_context(&codecCtx);
     avformat_close_input(&fmtCtx);
 
-    if (!result.samples.empty()) {
+    if (!ok) {
+        std::vector<float>().swap(result.samples);
+    } else if (!result.samples.empty()) {
         result.durationSeconds = static_cast<double>(result.samples.size() / targetChannels) / targetSampleRate;
         result.valid = true;
     } else {
