@@ -88,6 +88,7 @@ private slots:
     void testAudioEncoderFinalization();
     void testMixxxDjEngine();
     void testDjTransportAndUi();
+    void testDjActiveDeckOverview();
     void testDjEffectsRatesAndUi();
     void testUnsupportedOperationsAndCompressor();
     void testAudacityRecordingAndSqliteRoundTrip();
@@ -538,6 +539,92 @@ void SoundcoreTests::testDjTransportAndUi()
     for (const auto& event : stopped)
         QVERIFY(event[0].toInt() != 1 || event[1].toBool());
     dj.stop(1);
+    dj.shutdown();
+}
+
+void SoundcoreTests::testDjActiveDeckOverview()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString first = dir.filePath("first.wav");
+    const QString second = dir.filePath("second.wav");
+    QVERIFY(AudioEncoder::encodeBuffer(first, "WAV", makeSineStereo(48000, 0.2, 220, 0.2f), 48000, 2, 16));
+    QVERIFY(AudioEncoder::encodeBuffer(second, "WAV", makeSineStereo(48000, 0.2, 500, 0.8f), 48000, 2, 16));
+    MixxxIntegration dj;
+    QVERIFY(dj.initialize());
+    QVERIFY(dj.loadTrack(1, first));
+    dj.setPosition(1, 0.25);
+    DjModeWidget ui(&dj); // Also initialize correctly with a preloaded engine.
+    auto* overview = ui.findChild<WaveformWidget*>("mainDjWaveform");
+    auto* label = ui.findChild<QLabel*>("activeDeckLabel");
+    auto* deck1 = ui.findChild<DeckWidget*>("deckWidget1");
+    auto* deck2 = ui.findChild<DeckWidget*>("deckWidget2");
+    auto* deck3 = ui.findChild<DeckWidget*>("deckWidget3");
+    QVERIFY(overview && label && deck1 && deck2 && deck3);
+    auto* select1 = deck1->findChild<QPushButton*>("deckSelect");
+    auto* select2 = deck2->findChild<QPushButton*>("deckSelect");
+    auto* select3 = deck3->findChild<QPushButton*>("deckSelect");
+    auto* play1 = deck1->findChild<QPushButton*>("deckPlay");
+    auto* deck2Wave = deck2->findChild<WaveformWidget*>("deckWaveform");
+    QVERIFY(select1 && select2 && select3 && play1 && deck2Wave);
+    QCOMPARE(overview->waveformData(), dj.waveformPeaks(1));
+    QCOMPARE(overview->playheadPosition(), 0.25);
+    QVERIFY(select1->isChecked());
+
+    QVERIFY(dj.loadTrack(2, second));
+    dj.setPosition(2, 0.6);
+    QVERIFY(dj.waveformPeaks(1) != dj.waveformPeaks(2));
+    QCOMPARE(overview->waveformData(), dj.waveformPeaks(2));
+    QCOMPARE(overview->playheadPosition(), 0.6);
+    QVERIFY(select2->isChecked());
+    QVERIFY(!select1->isChecked());
+    select1->click();
+    QCOMPARE(label->text(), QString("Active deck: 1"));
+    QCOMPARE(overview->waveformData(), dj.waveformPeaks(1));
+    QCOMPARE(overview->playheadPosition(), 0.25);
+    dj.setPosition(2, 0.4);
+    QCOMPARE(overview->playheadPosition(), 0.25); // Inactive updates do not affect it.
+
+    overview->resize(1001, 100);
+    QMouseEvent seek(QEvent::MouseButtonPress, QPointF(750, 40), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(overview, &seek);
+    QCOMPARE(dj.position(1), 0.75);
+    QCOMPARE(dj.position(2), 0.4);
+    ui.playOrPauseActive();
+    QVERIFY(dj.isPlaying(1));
+    QVERIFY(!dj.isPlaying(2));
+    ui.playOrPauseActive();
+    QVERIFY(!dj.isPlaying(1));
+
+    // Seeking a deck waveform also selects it; shift does not create a dead selection in DJ mode.
+    deck2Wave->resize(1001, 100);
+    QMouseEvent deckSeek(QEvent::MouseButtonPress, QPointF(800, 40), Qt::LeftButton, Qt::LeftButton, Qt::ShiftModifier);
+    QApplication::sendEvent(deck2Wave, &deckSeek);
+    QCOMPARE(dj.position(2), 0.8);
+    QCOMPARE(overview->waveformData(), dj.waveformPeaks(2));
+    QCOMPARE(overview->playheadPosition(), 0.8);
+    QVERIFY(select2->isChecked());
+    play1->click();
+    QVERIFY(dj.isPlaying(1));
+    QCOMPARE(overview->waveformData(), dj.waveformPeaks(1));
+    QCOMPARE(overview->playheadPosition(), 0.75);
+    dj.pause(1);
+
+    // An empty deck clears the overview and cannot produce a false seek position.
+    select3->click();
+    QVERIFY(overview->waveformData().isEmpty());
+    QCOMPARE(overview->playheadPosition(), 0.0);
+    QApplication::sendEvent(overview, &seek);
+    QCOMPARE(overview->playheadPosition(), 0.0);
+    QCOMPARE(dj.position(3), 0.0);
+    select3->click(); // The selected button cannot be toggled off.
+    QVERIFY(select3->isChecked());
+
+    select1->click();
+    dj.setPosition(1, 1.0);
+    dj.play(1); // Restarting at EOF updates the playhead immediately.
+    QCOMPARE(dj.position(1), 0.0);
+    QCOMPARE(overview->playheadPosition(), 0.0);
     dj.shutdown();
 }
 

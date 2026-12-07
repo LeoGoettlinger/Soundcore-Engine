@@ -51,7 +51,19 @@ DjModeWidget::DjModeWidget(MixxxIntegration* mixxx, QWidget* parent)
         connect(m_mixxx, &MixxxIntegration::recordingStopped, this, [this]() {
             if (m_recordButton) m_recordButton->setChecked(false);
         });
+        // A widget may be created after the engine has already loaded tracks.
+        for (int deck = 1; deck <= 4; ++deck) {
+            if (!m_mixxx->isDeckLoaded(deck)) continue;
+            auto* widget = m_deckWidgets[deck - 1];
+            widget->setTrackInfo(m_mixxx->trackPath(deck));
+            widget->setWaveformPeaks(m_mixxx->waveformPeaks(deck));
+            widget->setBpm(m_mixxx->estimatedBpm(deck) * m_mixxx->rate(deck));
+            widget->setRate(m_mixxx->rate(deck));
+            widget->setPosition(m_mixxx->position(deck));
+            widget->setPlaying(m_mixxx->isPlaying(deck));
+        }
     }
+    setActiveDeck(1, true);
 }
 
 DjModeWidget::~DjModeWidget() = default;
@@ -102,7 +114,12 @@ void DjModeWidget::setupDeckWidgets()
     deckLayout->setSpacing(4);
 
     // Top: Active deck waveform overview
+    m_activeDeckLabel = new QLabel();
+    m_activeDeckLabel->setObjectName("activeDeckLabel");
+    deckLayout->addWidget(m_activeDeckLabel);
     m_mainWaveform = new WaveformWidget();
+    m_mainWaveform->setObjectName("mainDjWaveform");
+    m_mainWaveform->setSelectionEnabled(false);
     m_mainWaveform->setMinimumHeight(90);
     m_mainWaveform->setMaximumHeight(130);
     connect(m_mainWaveform, &WaveformWidget::positionClicked, this, [this](double pos) {
@@ -118,8 +135,11 @@ void DjModeWidget::setupDeckWidgets()
         m_deckWidgets[i] = new DeckWidget(i + 1, m_mixxx);
         m_deckSplitter->addWidget(m_deckWidgets[i]);
 
+        connect(m_deckWidgets[i], &DeckWidget::activationRequested, this, [this, i]() {
+            setActiveDeck(i + 1);
+        });
         connect(m_deckWidgets[i], &DeckWidget::playRequested, this, [this, i](bool play) {
-            m_lastActiveDeck = i + 1;
+            setActiveDeck(i + 1);
             if (m_mixxx) play ? m_mixxx->play(i + 1) : m_mixxx->pause(i + 1);
             m_deckWidgets[i]->setPlaying(m_mixxx && m_mixxx->isPlaying(i + 1));
         });
@@ -315,21 +335,38 @@ void DjModeWidget::loadTrackDialog(int deck)
     }
 }
 
+void DjModeWidget::setActiveDeck(int deck, bool refresh)
+{
+    if (deck < 1 || deck > 4) return;
+    if (deck == m_lastActiveDeck && !refresh) {
+        // Restore the checked state if the selected button was clicked again.
+        if (m_deckWidgets[deck - 1]) m_deckWidgets[deck - 1]->setActive(true);
+        return;
+    }
+    m_lastActiveDeck = deck;
+    for (int i = 0; i < 4; ++i)
+        if (m_deckWidgets[i]) m_deckWidgets[i]->setActive(i + 1 == deck);
+    if (m_activeDeckLabel) m_activeDeckLabel->setText(tr("Active deck: %1").arg(deck));
+    if (m_mainWaveform) {
+        // Zoom and selection belong to the old track, not the new one.
+        m_mainWaveform->clear();
+        if (m_mixxx && m_mixxx->isDeckLoaded(deck)) {
+            m_mainWaveform->setWaveformData(m_mixxx->waveformPeaks(deck));
+            m_mainWaveform->setPlayheadPosition(m_mixxx->position(deck));
+        }
+    }
+}
+
 void DjModeWidget::onMixxxDeckLoaded(int deck, const QString& path)
 {
     if (deck >= 1 && deck <= 4 && m_deckWidgets[deck - 1]) {
-        m_lastActiveDeck = deck;
         m_deckWidgets[deck - 1]->setTrackInfo(path);
         if (m_mixxx) {
-            auto peaks = m_mixxx->waveformPeaks(deck, 600);
-            m_deckWidgets[deck - 1]->setWaveformPeaks(peaks);
+            m_deckWidgets[deck - 1]->setWaveformPeaks(m_mixxx->waveformPeaks(deck));
             m_deckWidgets[deck - 1]->setBpm(m_mixxx->estimatedBpm(deck) * m_mixxx->rate(deck));
             m_deckWidgets[deck - 1]->setRate(m_mixxx->rate(deck));
-            if (m_mainWaveform) {
-                m_mainWaveform->setWaveformData(peaks);
-                m_mainWaveform->setPlayheadPosition(0.0);
-            }
         }
+        setActiveDeck(deck, true);
     }
     emit trackLoaded(deck, path);
 }

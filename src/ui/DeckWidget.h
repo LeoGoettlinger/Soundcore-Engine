@@ -23,12 +23,14 @@ public:
     void setTrackInfo(const QString& path);
     void setWaveformPeaks(const QVector<float>& peaks);
     void setPlaying(bool playing);
+    void setActive(bool active);
     void setPosition(double position); // 0.0 - 1.0
     void setBpm(double bpm);
     void setRate(double rate);
     void setKey(const QString& key);
 
 signals:
+    void activationRequested();
     void playRequested(bool play);
     void cueRequested(bool cue);
     void syncRequested();
@@ -68,6 +70,7 @@ private:
     class WaveformWidget* m_waveform = nullptr;
 
     // Transport
+    QPushButton* m_activeButton = nullptr;
     QPushButton* m_playButton = nullptr;
     QPushButton* m_cueButton = nullptr;
     QPushButton* m_syncButton = nullptr;

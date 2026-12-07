@@ -21,6 +21,9 @@ public:
     void setAudioEngine(AudioEngine* engine);
     void setWaveformData(const QVector<float>& peaks); // Normalized peak values
     void setPlayheadPosition(double position); // 0.0 - 1.0
+    const QVector<float>& waveformData() const { return m_peaks; }
+    double playheadPosition() const { return m_playheadPos; }
+    void setSelectionEnabled(bool enabled);
     void setSelection(double start, double end);
     void clear();
 
@@ -48,6 +51,7 @@ private:
     double m_selectionEnd = -1.0;
     double m_zoom = 1.0;
     double m_offset = 0.0;
+    bool m_selectionEnabled = true;
     bool m_draggingPlayhead = false;
     bool m_draggingSelection = false;
     int m_dragHandle = 0; // 0=none, 1=start, 2=end, 3=move, 4=new selection

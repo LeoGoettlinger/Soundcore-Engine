@@ -47,6 +47,7 @@ private slots:
     void onRecordButtonClicked();
 
 private:
+    void setActiveDeck(int deck, bool refresh = false);
     void setupUi();
     void setupDeckWidgets();
     void setupLibraryBrowser();
@@ -68,6 +69,7 @@ private:
     StreamingBrowser* m_streamingBrowser = nullptr;
     EffectsPanel* m_effectsPanel = nullptr;
     WaveformWidget* m_mainWaveform = nullptr;
+    QLabel* m_activeDeckLabel = nullptr;
 
     QSlider* m_crossfader = nullptr;
     QSlider* m_masterVolume = nullptr;

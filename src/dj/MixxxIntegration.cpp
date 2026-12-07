@@ -526,6 +526,7 @@ void MixxxIntegration::play(int deck)
 {
     if (deck < 1 || deck > 4) return;
     bool changed = false;
+    bool restarted = false;
     {
         QMutexLocker locker(&pimpl->mutex);
         auto& d = pimpl->decks[deck - 1];
@@ -533,6 +534,7 @@ void MixxxIntegration::play(int deck)
             size_t totalFrames = d.samples.size() / d.channels;
             if (d.framePos >= static_cast<double>(totalFrames)) {
                 d.framePos = 0.0;
+                restarted = true;
             }
             if (!d.playing) {
                 ++d.transportVersion;
@@ -541,6 +543,7 @@ void MixxxIntegration::play(int deck)
             }
         }
     }
+    if (restarted) emit deckPositionChanged(deck, 0.0);
     if (changed) emit deckPlayingChanged(deck, true);
 }
 
@@ -582,10 +585,9 @@ void MixxxIntegration::setPosition(int deck, double position)
     {
         QMutexLocker locker(&pimpl->mutex);
         auto& d = pimpl->decks[deck - 1];
-        if (!d.samples.empty()) {
-            double totalFrames = static_cast<double>(d.samples.size() / d.channels);
-            d.framePos = position * totalFrames;
-        }
+        if (d.samples.empty()) return;
+        double totalFrames = static_cast<double>(d.samples.size() / d.channels);
+        d.framePos = position * totalFrames;
     }
     emit deckPositionChanged(deck, position);
 }

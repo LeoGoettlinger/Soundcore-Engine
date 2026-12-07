@@ -37,6 +37,19 @@ void WaveformWidget::setPlayheadPosition(double position)
     update();
 }
 
+void WaveformWidget::setSelectionEnabled(bool enabled)
+{
+    m_selectionEnabled = enabled;
+    if (!enabled) {
+        m_selectionStart = m_selectionEnd = -1.0;
+        m_draggingSelection = false;
+        m_dragHandle = 0;
+    }
+    setToolTip(enabled ? tr("Click to seek; Shift-drag to select a range.")
+                       : tr("Click to seek."));
+    update();
+}
+
 void WaveformWidget::setSelection(double start, double end)
 {
     m_selectionStart = qBound(0.0, start, 1.0);
@@ -49,6 +62,9 @@ void WaveformWidget::setSelection(double start, double end)
 void WaveformWidget::clear()
 {
     m_peaks.clear();
+    m_draggingPlayhead = false;
+    m_draggingSelection = false;
+    m_dragHandle = 0;
     m_playheadPos = 0.0;
     m_selectionStart = -1.0;
     m_selectionEnd = -1.0;
@@ -208,7 +224,7 @@ void WaveformWidget::mousePressEvent(QMouseEvent* event)
     double localX = event->position().x() / double(width() - 1);
     double pos = qBound(0.0, startNorm + localX * span, 1.0);
 
-    if (event->modifiers() & Qt::ShiftModifier) {
+    if (m_selectionEnabled && (event->modifiers() & Qt::ShiftModifier)) {
         m_selectionAnchor = pos;
         m_selectionStart = m_selectionEnd = pos;
         m_draggingSelection = true;
@@ -224,7 +240,7 @@ void WaveformWidget::mousePressEvent(QMouseEvent* event)
         return;
     }
 
-    if (m_selectionStart >= 0 && m_selectionEnd >= 0) {
+    if (m_selectionEnabled && m_selectionStart >= 0 && m_selectionEnd >= 0) {
         int selStartX = static_cast<int>(((m_selectionStart - startNorm) / span) * (width() - 1));
         int selEndX = static_cast<int>(((m_selectionEnd - startNorm) / span) * (width() - 1));
 

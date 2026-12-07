@@ -8,6 +8,7 @@ A unified Linux desktop application combining a **4-deck DJ mixing engine** and 
 
 ### DJ Mode
 - 4-deck mixing with FFmpeg multi-format decoding, waveform rendering, BPM estimation, linked tempo/pitch control, and tempo-only sync (no beat alignment)
+- Select a deck with its numbered button, play control, or waveform seek; the overview and toolbar transport follow that deck. Loading a track also selects its deck.
 - Per-deck 3-band EQ (Low / Mid / High), filter, gain, 8 hotcues, loops, and fixed crossfader assignment (decks 1/3 left, 2/4 right)
 - 4 per-deck FX slots with bypass toggles, effect selection, and parameter sliders (`Mix`, `Depth`, `Rate`, `Feedback`); the Master tab provides quick controls, not a master FX bus
 - Master mix recording to WAV/FLAC/MP3/OGG/M4A/AIFF

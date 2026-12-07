@@ -57,8 +57,14 @@ void DeckWidget::setTrackInfo(const QString& path)
 void DeckWidget::setWaveformPeaks(const QVector<float>& peaks)
 {
     if (m_waveform) {
+        m_waveform->clear();
         m_waveform->setWaveformData(peaks);
     }
+}
+
+void DeckWidget::setActive(bool active)
+{
+    if (m_activeButton) m_activeButton->setChecked(active);
 }
 
 void DeckWidget::setPlaying(bool playing)
@@ -111,6 +117,13 @@ void DeckWidget::setupUi()
 
     // Deck header
     auto* headerLayout = new QHBoxLayout();
+    m_activeButton = new QPushButton(QString::number(m_deckNumber));
+    m_activeButton->setObjectName("deckSelect");
+    m_activeButton->setCheckable(true);
+    m_activeButton->setToolTip(tr("Select this deck for the overview and toolbar transport."));
+    connect(m_activeButton, &QPushButton::clicked, this, &DeckWidget::activationRequested);
+    headerLayout->addWidget(m_activeButton);
+
     m_trackLabel = new QLabel(QString("Deck %1").arg(m_deckNumber));
     m_trackLabel->setStyleSheet("font-weight: bold; font-size: 13px;");
     m_trackLabel->setMinimumWidth(80);
@@ -140,10 +153,13 @@ void DeckWidget::setupUi()
 
     // Waveform
     m_waveform = new WaveformWidget();
+    m_waveform->setObjectName("deckWaveform");
+    m_waveform->setSelectionEnabled(false);
     m_waveform->setMinimumHeight(80);
     m_waveform->setFrameStyle(QFrame::Box | QFrame::Sunken);
     m_waveform->setStyleSheet("background: #1a1a1a; border: 1px solid #333;");
     connect(m_waveform, &WaveformWidget::positionClicked, this, [this](double pos) {
+        emit activationRequested();
         if (m_mixxx) m_mixxx->setPosition(m_deckNumber, pos);
     });
     mainLayout->addWidget(m_waveform, 1);
