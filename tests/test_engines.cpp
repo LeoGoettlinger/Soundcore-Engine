@@ -89,6 +89,7 @@ private slots:
     void testMixxxDjEngine();
     void testDjTransportAndUi();
     void testDjActiveDeckOverview();
+    void testMonoAudioOutput();
     void testDjEffectsRatesAndUi();
     void testUnsupportedOperationsAndCompressor();
     void testAudacityRecordingAndSqliteRoundTrip();
@@ -626,6 +627,105 @@ void SoundcoreTests::testDjActiveDeckOverview()
     QCOMPARE(dj.position(1), 0.0);
     QCOMPARE(overview->playheadPosition(), 0.0);
     dj.shutdown();
+}
+
+void SoundcoreTests::testMonoAudioOutput()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    constexpr int frames = 512;
+    // Right-only audio would be silent if mono output discarded the right side.
+    std::vector<float> rightOnly(2048 * 2, 0.0f);
+    for (int i = 0; i < 2048; ++i)
+        rightOnly[2 * i + 1] = 0.65f * std::sin(2.0 * M_PI * 440.0 * i / 48000.0);
+    const QString path = dir.filePath("right-only.wav");
+    QVERIFY(AudioEncoder::encodeBuffer(path, "WAV", rightOnly, 48000, 2, 16));
+
+    MixxxIntegration dj;
+    QVERIFY(dj.initialize());
+    QVERIFY(dj.loadTrack(1, path));
+    dj.setCrossfader(-1.0f);
+    dj.setVolume(1, 1.0f);
+    dj.setMasterVolume(1.0f);
+    dj.play(1);
+    std::vector<float> stereo(frames * 2, 0.0f);
+    dj.renderFrames(stereo.data(), frames, 2, 48000);
+    QVERIFY(std::abs(stereo[2 * 27 + 1]) > 0.1f);
+    QVERIFY(std::abs(stereo[2 * 27]) < 1e-6f);
+
+    // Reload resets the DSP history, so the two renders are comparable.
+    QVERIFY(dj.loadTrack(1, path));
+    const QString mixPath = dir.filePath("mix.wav");
+    QVERIFY(dj.startRecording(mixPath));
+    dj.play(1);
+    std::vector<float> mono(frames, 0.125f); // Callback output is additive.
+    dj.renderFrames(mono.data(), frames, 1, 48000);
+    dj.stopRecording();
+    for (int i = 0; i < frames; ++i)
+        QVERIFY(std::abs(mono[i] - (0.125f + 0.5f * (stereo[2*i] + stereo[2*i+1]))) < 1e-5f);
+    const auto recorded = AudioDecoder::decodeFile(mixPath, 48000, 2);
+    QVERIFY(recorded.valid);
+    QVERIFY(recorded.samples.size() >= stereo.size());
+    for (int i = 0; i < frames; ++i) {
+        QVERIFY(std::abs(recorded.samples[2*i] - stereo[2*i]) < 1e-4f);
+        QVERIFY(std::abs(recorded.samples[2*i+1] - stereo[2*i+1]) < 1e-4f);
+    }
+    // Equal channels retain their level; opposite-polarity channels cancel.
+    for (float rightPolarity : {1.0f, -1.0f}) {
+        std::vector<float> signal(2048 * 2);
+        for (int i = 0; i < 2048; ++i) {
+            signal[2*i] = 0.4f;
+            signal[2*i+1] = 0.4f * rightPolarity;
+        }
+        const QString phasePath = dir.filePath(rightPolarity > 0 ? "equal.wav" : "opposite.wav");
+        QVERIFY(AudioEncoder::encodeBuffer(phasePath, "WAV", signal, 48000, 2, 16));
+        QVERIFY(dj.loadTrack(1, phasePath));
+        dj.play(1);
+        std::fill(stereo.begin(), stereo.end(), 0.0f);
+        dj.renderFrames(stereo.data(), frames, 2, 48000);
+        QVERIFY(dj.loadTrack(1, phasePath));
+        dj.play(1);
+        std::fill(mono.begin(), mono.end(), 0.0f);
+        dj.renderFrames(mono.data(), frames, 1, 48000);
+        for (int i = 0; i < frames; ++i) {
+            const float expected = rightPolarity > 0 ? stereo[2*i] : 0.0f;
+            QVERIFY(std::abs(mono[i] - expected) < 5e-5f);
+        }
+    }
+    dj.shutdown();
+
+    AudacityIntegration rec;
+    QVERIFY(rec.initialize());
+    QVERIFY(rec.importAudio(0, path));
+    rec.setTrackPan(0, 1.0f); // Hard right must still be heard on mono output.
+    rec.setMasterVolume(1.0f);
+    rec.play();
+    std::fill(stereo.begin(), stereo.end(), 0.0f);
+    rec.processAudio(nullptr, 0, stereo.data(), 2, frames, 48000);
+    QVERIFY(std::abs(stereo[2 * 27 + 1]) > 0.1f);
+    QVERIFY(std::abs(stereo[2 * 27]) < 1e-6f);
+    rec.stop();
+    rec.play();
+    std::fill(mono.begin(), mono.end(), 0.125f);
+    rec.processAudio(nullptr, 0, mono.data(), 1, frames, 48000);
+    for (int i = 0; i < frames; ++i)
+        QVERIFY(std::abs(mono[i] - (0.125f + 0.5f * (stereo[2*i] + stereo[2*i+1]))) < 1e-5f);
+    rec.stop();
+
+    // Monitoring uses the same stereo-to-mono output path as playback.
+    QVERIFY(rec.createProject(48000, 2));
+    rec.setTrackMonitor(0, 1);
+    rec.setTrackPan(0, 1.0f);
+    QVERIFY(rec.startRecording());
+    std::fill(mono.begin(), mono.end(), 0.0f);
+    rec.processAudio(rightOnly.data(), 2, mono.data(), 1, frames, 48000);
+    QVERIFY(std::abs(mono[27]) > 0.1f);
+    const auto captured = rec.getWaveformData(0, 0, frames);
+    QVERIFY(captured.size() >= frames * 2);
+    QVERIFY(std::abs(captured[2 * 27]) < 1e-6f);
+    QVERIFY(std::abs(captured[2 * 27 + 1] - rightOnly[2 * 27 + 1]) < 1e-6f);
+    rec.stopRecording();
+    rec.shutdown();
 }
 
 void SoundcoreTests::testDjEffectsRatesAndUi()

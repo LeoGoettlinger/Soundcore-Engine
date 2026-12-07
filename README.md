@@ -35,6 +35,7 @@ A unified Linux desktop application combining a **4-deck DJ mixing engine** and 
 ### Technical
 - **Qt 6 Widgets** native desktop UI with dark QSS theme (`resources/themes/dark.qss`)
 - **Audio Engine** using PortAudio duplex/output fallback, a `RingBuffer` utility, `libsoxr` resampling, and `FFmpeg` codecs. Recording and DJ mix encoding currently allocate and perform I/O in audio callbacks, so real-time safety and low-latency performance are not guaranteed.
+- Mono device output is the average of the processed left and right channels in both DJ and recording modes; out-of-phase stereo content can cancel. DJ mix recordings remain stereo.
 - **Settings Persistence** via INI configuration (`~/.config/SoundcoreEngine/settings.ini`)
 - **GPLv3** open-source license
 

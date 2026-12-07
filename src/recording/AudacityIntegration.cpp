@@ -1706,8 +1706,12 @@ void AudacityIntegration::processAudio(const float* input, int inChannels, float
             sumL += static_cast<double>(mixL) * mixL;
             sumR += static_cast<double>(mixR) * mixR;
 
-            output[f * outChannels] += mixL;
-            if (outChannels > 1) output[f * outChannels + 1] += mixR;
+            if (outChannels == 1)
+                output[f] += 0.5f * (mixL + mixR);
+            else {
+                output[f * outChannels] += mixL;
+                output[f * outChannels + 1] += mixR;
+            }
         }
 
         pimpl->masterL.store(static_cast<float>(std::sqrt(sumL / frames)), std::memory_order_relaxed);

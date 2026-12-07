@@ -1268,8 +1268,12 @@ void MixxxIntegration::renderFrames(float* output, int frames, int outChannels, 
             sumL += static_cast<double>(l) * l;
             sumR += static_cast<double>(r) * r;
 
-            output[f * outChannels] += l;
-            if (outChannels > 1) {
+            if (outChannels == 1) {
+                // Preserve both sides at unity gain for identical L/R signals.
+                // The recording buffer and DJ meters remain stereo.
+                output[f] += 0.5f * (l + r);
+            } else {
+                output[f * outChannels] += l;
                 output[f * outChannels + 1] += r;
             }
         }
