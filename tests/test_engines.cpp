@@ -92,6 +92,7 @@ class SoundcoreTests : public QObject
 
 private slots:
     void testAudioClientRouting();
+    void testAudioStreamFallbackAndRestart();
     void testAudioEncodeDecodeRoundTrip();
     void testDecoderErrorsAndResampling();
     void testAudioEncoderFinalization();
@@ -131,6 +132,129 @@ static std::vector<float> makeSineStereo(int sampleRate, double seconds, double 
         buf[static_cast<size_t>(f) * 2 + 1] = s;
     }
     return buf;
+}
+
+namespace {
+struct FakeAudioStream {
+    struct Attempt { bool input; bool output; double rate; unsigned long frames; };
+    std::vector<Attempt> attempts;
+    std::deque<bool> failOpen;
+    std::vector<QString> events;
+    PaStreamCallback* callback = nullptr;
+    void* callbackData = nullptr;
+    bool failStart = false;
+};
+FakeAudioStream* fakeStream = nullptr;
+PaError fakeOpen(PaStream** stream, const PaStreamParameters* input, const PaStreamParameters* output,
+                 double rate, unsigned long frames, PaStreamFlags, PaStreamCallback* callback, void* data)
+{
+    fakeStream->events.push_back("open");
+    fakeStream->attempts.push_back({input != nullptr, output != nullptr, rate, frames});
+    const bool fail = !fakeStream->failOpen.empty() && fakeStream->failOpen.front();
+    if (!fakeStream->failOpen.empty()) fakeStream->failOpen.pop_front();
+    if (fail) { *stream = nullptr; return paInvalidDevice; }
+    fakeStream->callback = callback;
+    fakeStream->callbackData = data;
+    *stream = reinterpret_cast<PaStream*>(fakeStream);
+    return paNoError;
+}
+PaError fakeStart(PaStream*)
+{
+    fakeStream->events.push_back("start");
+    if (fakeStream->failStart) return paInvalidDevice;
+    // Real PortAudio can call back before Pa_StartStream returns.
+    fakeStream->callback(nullptr, nullptr, 1, nullptr, 0, fakeStream->callbackData);
+    return paNoError;
+}
+PaError fakeStop(PaStream*) { fakeStream->events.push_back("stop"); return paNoError; }
+PaError fakeClose(PaStream*) { fakeStream->events.push_back("close"); return paNoError; }
+PaError fakeTerminate() { return paNoError; }
+}
+
+void SoundcoreTests::testAudioStreamFallbackAndRestart()
+{
+    FakeAudioStream backend;
+    fakeStream = &backend;
+    AudioEngine engine;
+    engine.m_streamApi.open = &fakeOpen;
+    engine.m_streamApi.start = &fakeStart;
+    engine.m_streamApi.stop = &fakeStop;
+    engine.m_streamApi.close = &fakeClose;
+    engine.m_streamApi.terminate = &fakeTerminate;
+    engine.m_initialized = true;
+    PaStreamParameters input{};
+    input.device = 2;
+    input.channelCount = 4;
+    input.sampleFormat = paFloat32;
+    PaStreamParameters output{};
+    output.device = 3;
+    output.channelCount = 2;
+    output.sampleFormat = paFloat32;
+    QVERIFY(engine.applyInputDevice(input, "fake-in"));
+    QVERIFY(engine.applyOutputDevice(output, "fake-out"));
+    int callbackIn = -1, callbackOut = -1;
+    double callbackRate = 0;
+    engine.registerAudioCallback([&](const float*, int in, float*, int out, int, double rate) {
+        callbackIn = in; callbackOut = out; callbackRate = rate;
+    });
+    QSignalSpy errors(&engine, &AudioEngine::errorOccurred);
+    QSignalSpy rates(&engine, &AudioEngine::sampleRateChanged);
+    backend.failOpen = {true, false};
+    QVERIFY(engine.startProcessing());
+    QCOMPARE(backend.attempts.size(), size_t(2));
+    QVERIFY(backend.attempts[0].input && backend.attempts[0].output);
+    QVERIFY(!backend.attempts[1].input && backend.attempts[1].output);
+    QCOMPARE(engine.currentInputDeviceId(), QString("fake-in"));
+    QCOMPARE(engine.activeInputChannels(), 0);
+    QCOMPARE(engine.activeOutputChannels(), 2);
+    QCOMPARE(callbackIn, 0);
+    QCOMPARE(callbackOut, 2);
+    QCOMPARE(errors.size(), 1);
+    QVERIFY(errors[0][0].toString().contains("output-only"));
+
+    // Reselecting the configured input must retry duplex, not silently no-op.
+    const size_t oldEvents = backend.events.size();
+    QVERIFY(engine.applyInputDevice(input, "fake-in"));
+    QCOMPARE(backend.events[oldEvents], QString("stop"));
+    QCOMPARE(backend.events[oldEvents + 1], QString("close"));
+    QCOMPARE(backend.events[oldEvents + 2], QString("open"));
+    QCOMPARE(engine.activeInputChannels(), 4);
+    QCOMPARE(callbackIn, 4);
+    QCOMPARE(callbackOut, 2);
+
+    QVERIFY(!engine.setSampleRate(std::numeric_limits<double>::quiet_NaN()));
+    QVERIFY(!engine.setSampleRate(std::numeric_limits<double>::infinity()));
+    QVERIFY(!engine.setSampleRate(999));
+    QVERIFY(!engine.setBufferSize(65537));
+    QCOMPARE(engine.sampleRate(), 48000.0);
+    QCOMPARE(rates.size(), 0);
+    QVERIFY(engine.setSampleRate(44100));
+    QCOMPARE(engine.sampleRate(), 44100.0);
+    QCOMPARE(callbackRate, 44100.0);
+    QCOMPARE(rates.size(), 1);
+
+    // Both attempts fail; restore the previous settings and stream.
+    backend.failOpen = {true, true, false};
+    QVERIFY(!engine.setSampleRate(96000));
+    QCOMPARE(engine.sampleRate(), 44100.0);
+    QCOMPARE(callbackRate, 44100.0);
+    QCOMPARE(rates.size(), 1);
+    QVERIFY(engine.isProcessing());
+    QCOMPARE(engine.activeInputChannels(), 4);
+    QCOMPARE(engine.currentInputDeviceId(), QString("fake-in"));
+
+    QVERIFY(engine.setBufferSize(512));
+    QCOMPARE(engine.bufferSize(), 512);
+    QCOMPARE(backend.attempts.back().frames, 512UL);
+    engine.stopProcessing();
+    QCOMPARE(engine.activeInputChannels(), 0);
+    QCOMPARE(engine.activeOutputChannels(), 0);
+    QVERIFY(engine.startProcessing());
+    QCOMPARE(engine.activeInputChannels(), 4);
+    engine.shutdown();
+    QVERIFY(engine.currentInputDeviceId().isEmpty());
+    QVERIFY(engine.currentOutputDeviceId().isEmpty());
+    fakeStream = nullptr;
 }
 
 void SoundcoreTests::testAudioClientRouting()

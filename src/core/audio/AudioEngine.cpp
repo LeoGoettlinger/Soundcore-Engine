@@ -22,7 +22,6 @@ struct AudioEngine::Impl {
     std::vector<float> scratchBuffer;
     RingBuffer* mixBuffer = nullptr;
     SampleRateConverter* src = nullptr;
-    bool initialized = false;
     std::atomic<bool> running{false};
     std::atomic<bool> clientXrunPending{false};
     std::atomic<float> rmsLeft{0.0f};
@@ -51,7 +50,7 @@ AudioEngine::~AudioEngine()
 
 bool AudioEngine::initialize(Backend backend)
 {
-    if (pimpl->initialized)
+    if (m_initialized)
         return true;
 
     m_backend = backend;
@@ -62,7 +61,7 @@ bool AudioEngine::initialize(Backend backend)
         return false;
     }
 
-    pimpl->initialized = true;
+    m_initialized = true;
     pimpl->inputDevices.clear();
     pimpl->outputDevices.clear();
 
@@ -133,18 +132,24 @@ bool AudioEngine::initialize(Backend backend)
 
 void AudioEngine::shutdown()
 {
-    if (!pimpl->initialized)
+    if (!m_initialized)
         return;
 
     stopProcessing();
 
     if (m_stream) {
-        Pa_CloseStream(m_stream);
+        m_streamApi.close(m_stream);
         m_stream = nullptr;
     }
 
-    Pa_Terminate();
-    pimpl->initialized = false;
+    m_streamApi.terminate();
+    m_initialized = false;
+    m_inputParams.device = paNoDevice;
+    m_outputParams.device = paNoDevice;
+    pimpl->currentInputId.clear();
+    pimpl->currentOutputId.clear();
+    pimpl->inputDevices.clear();
+    pimpl->outputDevices.clear();
 
     delete pimpl->mixBuffer;
     pimpl->mixBuffer = nullptr;
@@ -179,7 +184,6 @@ bool AudioEngine::setInputDevice(const QString& deviceId)
     if (deviceId.isEmpty())
         return false;
 
-    bool found = false;
     for (const auto& dev : pimpl->inputDevices) {
         if (dev.id == deviceId) {
             bool okIdx = false;
@@ -202,21 +206,17 @@ bool AudioEngine::setInputDevice(const QString& deviceId)
             }
             const PaDeviceInfo* matchedInfo = (matchedIdx != paNoDevice) ? Pa_GetDeviceInfo(matchedIdx) : nullptr;
             if (matchedInfo && matchedInfo->maxInputChannels > 0) {
-                m_inputParams.device = matchedIdx;
-                m_inputParams.channelCount = std::min(matchedInfo->maxInputChannels, 14);
-                m_inputParams.sampleFormat = paFloat32;
-                m_inputParams.suggestedLatency = matchedInfo->defaultLowInputLatency;
-                m_inputParams.hostApiSpecificStreamInfo = nullptr;
-                pimpl->currentInputId = dev.id;
-                found = true;
+                PaStreamParameters params{};
+                params.device = matchedIdx;
+                params.channelCount = std::min(matchedInfo->maxInputChannels, 14);
+                params.sampleFormat = paFloat32;
+                params.suggestedLatency = matchedInfo->defaultLowInputLatency;
+                return applyInputDevice(params, dev.id);
             }
             break;
         }
     }
-    if (found && m_stream) {
-        return restartStream();
-    }
-    return found;
+    return false;
 }
 
 bool AudioEngine::setOutputDevice(const QString& deviceId)
@@ -224,7 +224,6 @@ bool AudioEngine::setOutputDevice(const QString& deviceId)
     if (deviceId.isEmpty())
         return false;
 
-    bool found = false;
     for (const auto& dev : pimpl->outputDevices) {
         if (dev.id == deviceId) {
             bool okIdx = false;
@@ -247,62 +246,89 @@ bool AudioEngine::setOutputDevice(const QString& deviceId)
             }
             const PaDeviceInfo* matchedInfo = (matchedIdx != paNoDevice) ? Pa_GetDeviceInfo(matchedIdx) : nullptr;
             if (matchedInfo && matchedInfo->maxOutputChannels > 0) {
-                m_outputParams.device = matchedIdx;
-                m_outputParams.channelCount = std::min(matchedInfo->maxOutputChannels, 2);
-                m_outputParams.sampleFormat = paFloat32;
-                m_outputParams.suggestedLatency = matchedInfo->defaultLowOutputLatency;
-                m_outputParams.hostApiSpecificStreamInfo = nullptr;
-                pimpl->currentOutputId = dev.id;
-                found = true;
+                PaStreamParameters params{};
+                params.device = matchedIdx;
+                params.channelCount = std::min(matchedInfo->maxOutputChannels, 2);
+                params.sampleFormat = paFloat32;
+                params.suggestedLatency = matchedInfo->defaultLowOutputLatency;
+                return applyOutputDevice(params, dev.id);
             }
             break;
         }
     }
-    if (found && m_stream) {
-        return restartStream();
+    return false;
+}
+
+bool AudioEngine::applyInputDevice(const PaStreamParameters& params, const QString& id)
+{
+    const bool running = isProcessing();
+    if (id == pimpl->currentInputId && (!running || activeInputChannels() > 0)) return true;
+    const auto old = m_inputParams;
+    const QString oldId = pimpl->currentInputId;
+    if (running) stopProcessing();
+    m_inputParams = params;
+    pimpl->currentInputId = id;
+    if (running && !startProcessing()) {
+        m_inputParams = old;
+        pimpl->currentInputId = oldId;
+        if (!startProcessing()) emit errorOccurred(tr("Could not restore the previous audio stream."));
+        return false;
     }
-    return found;
+    // A successful output-only fallback is not a successful input selection.
+    return !running || activeInputChannels() > 0;
+}
+
+bool AudioEngine::applyOutputDevice(const PaStreamParameters& params, const QString& id)
+{
+    const bool running = isProcessing();
+    if (id == pimpl->currentOutputId) return true;
+    const auto old = m_outputParams;
+    const QString oldId = pimpl->currentOutputId;
+    if (running) stopProcessing();
+    m_outputParams = params;
+    pimpl->currentOutputId = id;
+    if (running && !startProcessing()) {
+        m_outputParams = old;
+        pimpl->currentOutputId = oldId;
+        if (!startProcessing()) emit errorOccurred(tr("Could not restore the previous audio stream."));
+        return false;
+    }
+    return true;
 }
 
 bool AudioEngine::setSampleRate(double sampleRate)
 {
-    if (sampleRate <= 0.0)
+    if (!std::isfinite(sampleRate) || sampleRate < 1000.0 || sampleRate > 768000.0)
         return false;
-    if (qFuzzyCompare(m_sampleRate, sampleRate))
-        return true;
-
+    if (qFuzzyCompare(m_sampleRate, sampleRate)) return true;
+    const bool running = isProcessing();
+    const double old = m_sampleRate;
+    if (running) stopProcessing();
     m_sampleRate = sampleRate;
-    emit sampleRateChanged(sampleRate);
-    if (m_stream) {
-        return restartStream();
+    if (running && !startProcessing()) {
+        m_sampleRate = old;
+        if (!startProcessing()) emit errorOccurred(tr("Could not restore the previous audio stream."));
+        return false;
     }
+    emit sampleRateChanged(sampleRate);
     return true;
 }
 
 bool AudioEngine::setBufferSize(int frames)
 {
-    if (frames <= 0)
-        return false;
-    if (m_bufferSize == frames)
-        return true;
-
+    if (frames <= 0 || frames > 65536) return false;
+    if (m_bufferSize == frames) return true;
+    const bool running = isProcessing();
+    const int old = m_bufferSize;
+    if (running) stopProcessing();
     m_bufferSize = frames;
+    if (running && !startProcessing()) {
+        m_bufferSize = old;
+        if (!startProcessing()) emit errorOccurred(tr("Could not restore the previous audio stream."));
+        return false;
+    }
     emit bufferSizeChanged(frames);
-    if (m_stream) {
-        return restartStream();
-    }
     return true;
-}
-
-bool AudioEngine::restartStream()
-{
-    bool wasRunning = pimpl->running.load();
-    stopProcessing();
-    bool ok = startProcessing();
-    if (wasRunning && !ok) {
-        qCritical() << "Failed to restart audio stream";
-    }
-    return ok;
 }
 
 int AudioEngine::registerClient(const AudioClient& client)
@@ -351,80 +377,59 @@ void AudioEngine::unregisterAudioCallback(int callbackId)
 
 bool AudioEngine::startProcessing()
 {
-    if (pimpl->running.load())
-        return true;
-
-    if (!pimpl->initialized)
-        return false;
-
+    if (pimpl->running.load()) return true;
+    if (!m_initialized) return false;
     const PaStreamParameters* inPtr = (m_inputParams.device != paNoDevice) ? &m_inputParams : nullptr;
     const PaStreamParameters* outPtr = (m_outputParams.device != paNoDevice) ? &m_outputParams : nullptr;
-
     if (!inPtr && !outPtr) {
-        qWarning() << "No audio devices available";
+        emit errorOccurred(tr("No audio devices available."));
         return false;
     }
-
-    PaError err = Pa_OpenStream(&m_stream,
-                                inPtr,
-                                outPtr,
-                                m_sampleRate,
-                                static_cast<unsigned long>(m_bufferSize),
-                                paClipOff,
-                                paCallback,
-                                this);
-
-    // If full-duplex failed (e.g. input/output sample-rate mismatch), fall back to output-only
-    if (err != paNoError && inPtr && outPtr) {
-        qWarning() << "Full-duplex PortAudio open failed (" << Pa_GetErrorText(err)
-                   << "), falling back to output-only stream";
-        m_inputParams.device = paNoDevice;
-        err = Pa_OpenStream(&m_stream,
-                            nullptr,
-                            outPtr,
-                            m_sampleRate,
-                            static_cast<unsigned long>(m_bufferSize),
-                            paClipOff,
-                            paCallback,
-                            this);
+    PaStream* stream = nullptr;
+    PaError err = m_streamApi.open(&stream, inPtr, outPtr, m_sampleRate,
+                                   static_cast<unsigned long>(m_bufferSize), paClipOff, paCallback, this);
+    const bool fallback = err != paNoError && inPtr && outPtr;
+    if (fallback) {
+        qWarning() << "Full-duplex PortAudio open failed (" << Pa_GetErrorText(err) << "), trying output-only";
+        stream = nullptr;
+        err = m_streamApi.open(&stream, nullptr, outPtr, m_sampleRate,
+                               static_cast<unsigned long>(m_bufferSize), paClipOff, paCallback, this);
     }
-
     if (err != paNoError) {
-        qWarning() << "Failed to open PortAudio stream:" << Pa_GetErrorText(err);
-        emit errorOccurred(QString("PortAudio error: %1").arg(Pa_GetErrorText(err)));
+        emit errorOccurred(tr("PortAudio error: %1").arg(Pa_GetErrorText(err)));
         return false;
     }
-
-    err = Pa_StartStream(m_stream);
+    // The callback may run during Pa_StartStream, so publish the actual stream
+    // channel counts before starting, and change them only after stopping.
+    m_activeInputChannels.store(inPtr && !fallback ? inPtr->channelCount : 0);
+    m_activeOutputChannels.store(outPtr ? outPtr->channelCount : 0);
+    m_stream = stream;
+    err = m_streamApi.start(m_stream);
     if (err != paNoError) {
-        qWarning() << "Failed to start PortAudio stream:" << Pa_GetErrorText(err);
-        Pa_CloseStream(m_stream);
+        m_streamApi.close(m_stream);
         m_stream = nullptr;
-        emit errorOccurred(QString("PortAudio error: %1").arg(Pa_GetErrorText(err)));
+        m_activeInputChannels.store(0);
+        m_activeOutputChannels.store(0);
+        emit errorOccurred(tr("PortAudio error: %1").arg(Pa_GetErrorText(err)));
         return false;
     }
-
     pimpl->running.store(true);
-    qInfo() << "Audio processing started at" << m_sampleRate << "Hz, buffer" << m_bufferSize
-            << "inCh:" << (m_inputParams.device != paNoDevice ? m_inputParams.channelCount : 0)
-            << "outCh:" << (m_outputParams.device != paNoDevice ? m_outputParams.channelCount : 0);
+    if (fallback)
+        emit errorOccurred(tr("Audio input is unavailable; running output-only. Check the selected devices and sample rate."));
     return true;
 }
 
 void AudioEngine::stopProcessing()
 {
-    if (!pimpl->running.load())
-        return;
-
+    if (!pimpl->running.load()) return;
     pimpl->running.store(false);
-
     if (m_stream) {
-        Pa_StopStream(m_stream);
-        Pa_CloseStream(m_stream);
+        m_streamApi.stop(m_stream);
+        m_streamApi.close(m_stream);
         m_stream = nullptr;
     }
-
-    qInfo() << "Audio processing stopped";
+    m_activeInputChannels.store(0);
+    m_activeOutputChannels.store(0);
 }
 
 bool AudioEngine::isProcessing() const
@@ -451,8 +456,8 @@ float AudioEngine::outputRmsRight() const
 
 void AudioEngine::processAudio(const float* input, float* output, unsigned long frames)
 {
-    const int outChannels = (m_outputParams.device != paNoDevice) ? m_outputParams.channelCount : 0;
-    const int inChannels = (m_inputParams.device != paNoDevice) ? m_inputParams.channelCount : 0;
+    const int outChannels = m_activeOutputChannels.load(std::memory_order_relaxed);
+    const int inChannels = m_activeInputChannels.load(std::memory_order_relaxed);
     processAudioBlock(input, inChannels, output, outChannels, frames);
 }
 

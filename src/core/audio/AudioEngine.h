@@ -6,6 +6,7 @@
 #include <QMutex>
 #include <functional>
 #include <memory>
+#include <atomic>
 #include <portaudio.h>
 #include <soxr.h>
 
@@ -33,7 +34,10 @@ public:
     // Device management
     QVector<AudioDevice> getInputDevices() const;
     QVector<AudioDevice> getOutputDevices() const;
+    // Configured devices; input can be unavailable during output-only fallback.
     QString currentInputDeviceId() const;
+    int activeInputChannels() const { return m_activeInputChannels.load(); }
+    int activeOutputChannels() const { return m_activeOutputChannels.load(); }
     QString currentOutputDeviceId() const;
     bool setInputDevice(const QString& deviceId);
     bool setOutputDevice(const QString& deviceId);
@@ -97,6 +101,18 @@ private:
     AudioEngine();
     ~AudioEngine();
 
+    struct StreamApi {
+        decltype(&Pa_OpenStream) open = &Pa_OpenStream;
+        decltype(&Pa_StartStream) start = &Pa_StartStream;
+        decltype(&Pa_StopStream) stop = &Pa_StopStream;
+        decltype(&Pa_CloseStream) close = &Pa_CloseStream;
+        decltype(&Pa_Terminate) terminate = &Pa_Terminate;
+    };
+    StreamApi m_streamApi;
+    bool m_initialized = false;
+    std::atomic<int> m_activeInputChannels{0};
+    std::atomic<int> m_activeOutputChannels{0};
+
     struct Impl;
     std::unique_ptr<Impl> pimpl;
 
@@ -117,5 +133,6 @@ private:
     void processAudio(const float* input, float* output, unsigned long frames);
     void processAudioBlock(const float* input, int inChannels, float* output, int outChannels,
                            unsigned long frames);
-    bool restartStream();
+    bool applyInputDevice(const PaStreamParameters& params, const QString& id);
+    bool applyOutputDevice(const PaStreamParameters& params, const QString& id);
 };
