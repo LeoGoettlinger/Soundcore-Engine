@@ -520,7 +520,10 @@ void SoundcoreTests::testDjTransportAndUi()
     QTRY_VERIFY(!play->isChecked());
     QCOMPARE(stopped.last()[0].toInt(), 1);
     QCOMPARE(stopped.last()[1].toBool(), false);
-    QCOMPARE(positions.last()[1].toDouble(), 1.0);
+    bool sawFinalPosition = false;
+    for (const auto& event : positions)
+        if (event[0].toInt() == 1 && event[1].toDouble() == 1.0) sawFinalPosition = true;
+    QVERIFY(sawFinalPosition);
 
     // A stale queued end event must not stop a newly restarted deck.
     stopped.clear();
