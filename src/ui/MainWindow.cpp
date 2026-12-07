@@ -64,6 +64,11 @@ MainWindow::MainWindow(QWidget* parent)
     connect(m_modeComboBox, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, &MainWindow::onModeChanged);
 
+    connect(m_audioEngine, &AudioEngine::errorOccurred, this, &MainWindow::onErrorOccurred);
+    connect(m_audioEngine, &AudioEngine::xrunOccurred, this, [this]() {
+        if (m_statusLabel)
+            m_statusLabel->setText(tr("Audio buffer overrun or underrun; audio may have been lost."));
+    });
     connect(m_audioEngine, &AudioEngine::modeChanged,
             this, [this](AudioEngine::Mode mode) {
                 int index = (mode == AudioEngine::Mode::DJ) ? 0 : 1;
@@ -262,6 +267,7 @@ void MainWindow::setupToolBar()
 void MainWindow::setupStatusBar()
 {
     m_statusLabel = new QLabel(tr("Ready"));
+    m_statusLabel->setObjectName("applicationStatus");
     m_statusLabel->setMinimumWidth(200);
     statusBar()->addWidget(m_statusLabel, 1);
 

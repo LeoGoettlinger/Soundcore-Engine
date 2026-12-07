@@ -40,7 +40,8 @@ public:
     bool setSampleRate(double sampleRate);
     bool setBufferSize(int frames);
 
-    // Multi-client audio routing
+    // Device-facing RingBuffer clients. Buffers must remain alive until the
+    // client is unregistered and must obey RingBuffer's SPSC ownership rules.
     enum class ClientType { Deck, Sampler, Recorder, Monitor, Master };
     struct AudioClient {
         ClientType type;
@@ -51,6 +52,7 @@ public:
     };
     int registerClient(const AudioClient& client);
     void unregisterClient(int clientId);
+    // Arbitrary client-to-client routing is not implemented; both return false.
     bool connectClients(int sourceId, int destId);
     bool disconnectClients(int sourceId, int destId);
 
@@ -91,6 +93,7 @@ signals:
     void errorOccurred(const QString& message);
 
 private:
+    friend class SoundcoreTests; // Exercise audio blocks without a physical device.
     AudioEngine();
     ~AudioEngine();
 
@@ -112,5 +115,7 @@ private:
                           PaStreamCallbackFlags statusFlags,
                           void* userData);
     void processAudio(const float* input, float* output, unsigned long frames);
+    void processAudioBlock(const float* input, int inChannels, float* output, int outChannels,
+                           unsigned long frames);
     bool restartStream();
 };

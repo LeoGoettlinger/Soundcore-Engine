@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <QElapsedTimer>
 
+#include "core/audio/AudioEngine.h"
 #include "core/audio/AudioDecoder.h"
 #include "core/audio/AudioEncoder.h"
 #include "core/audio/RingBuffer.h"
@@ -90,6 +91,7 @@ class SoundcoreTests : public QObject
     Q_OBJECT
 
 private slots:
+    void testAudioClientRouting();
     void testAudioEncodeDecodeRoundTrip();
     void testDecoderErrorsAndResampling();
     void testAudioEncoderFinalization();
@@ -129,6 +131,91 @@ static std::vector<float> makeSineStereo(int sampleRate, double seconds, double 
         buf[static_cast<size_t>(f) * 2 + 1] = s;
     }
     return buf;
+}
+
+void SoundcoreTests::testAudioClientRouting()
+{
+    auto& engine = AudioEngine::instance();
+    // No physical device is involved in these injected PortAudio-style blocks.
+    QVERIFY(!engine.isProcessing());
+    RingBuffer captureMono(1, 4), monitorStereo(2, 8), ignoredInput(2, 8), sourceMono(1, 8);
+    struct Cleanup {
+        AudioEngine& engine;
+        std::vector<int> clients;
+        int callback = -1;
+        ~Cleanup() {
+            if (callback >= 0) engine.unregisterAudioCallback(callback);
+            for (int id : clients) engine.unregisterClient(id);
+        }
+    } cleanup{engine};
+    const int recorder = engine.registerClient({AudioEngine::ClientType::Recorder, 1, &captureMono, nullptr, nullptr});
+    const int monitor = engine.registerClient({AudioEngine::ClientType::Monitor, 2, &monitorStereo, nullptr, nullptr});
+    const int deck = engine.registerClient({AudioEngine::ClientType::Deck, 1, &ignoredInput, &sourceMono, nullptr});
+    cleanup.clients = {recorder, monitor, deck};
+    QSignalSpy errors(&engine, &AudioEngine::errorOccurred);
+    QVERIFY(!engine.connectClients(deck, recorder));
+    QVERIFY(!engine.disconnectClients(deck, recorder));
+    QVERIFY(!engine.connectClients(-1, -1));
+    QCOMPARE(errors.size(), 3);
+    QVERIFY(errors[0][0].toString().contains("not supported"));
+
+    int callbackCount = 0;
+    int lastInChannels = -1, lastOutChannels = -1;
+    cleanup.callback = engine.registerAudioCallback([&](const float*, int inChannels, float* output,
+                                                        int outChannels, int frames, double) {
+        ++callbackCount;
+        lastInChannels = inChannels;
+        lastOutChannels = outChannels;
+        if (output && outChannels > 0)
+            for (int i = 0; i < frames * outChannels; ++i) output[i] += 0.1f;
+    });
+    const float input[] = {0.2f, 0.6f, -0.2f, 0.2f, 0.8f, 0.4f, -0.6f, -0.2f};
+    QSignalSpy xruns(&engine, &AudioEngine::xrunOccurred);
+    engine.processAudioBlock(input, 2, nullptr, 0, 4);
+    QCOMPARE(callbackCount, 1);
+    QCOMPARE(lastInChannels, 2);
+    QCOMPARE(lastOutChannels, 0);
+    QCOMPARE(captureMono.availableRead(), 4);
+    QCOMPARE(monitorStereo.availableRead(), 4);
+    QCOMPARE(ignoredInput.availableRead(), 0); // Deck clients are not capture clients.
+    float mono[4]{};
+    QCOMPARE(captureMono.peek(mono, 4, 1), 4);
+    const float expected[] = {0.4f, 0.0f, 0.6f, -0.4f};
+    for (int i = 0; i < 4; ++i) QVERIFY(std::abs(mono[i] - expected[i]) < 1e-6f);
+    float copied[8]{};
+    QCOMPARE(monitorStereo.read(copied, 4, 2), 4);
+    QVERIFY(std::equal(copied, copied + 8, input));
+
+    // Full capture buffers drop new frames but deliver one coalesced xrun.
+    engine.processAudioBlock(input, 2, nullptr, 0, 4);
+    engine.processAudioBlock(input, 2, nullptr, 0, 4);
+    QCOMPARE(xruns.size(), 0);
+    QCoreApplication::processEvents();
+    QCOMPARE(xruns.size(), 1);
+    QCOMPARE(captureMono.read(mono, 4, 1), 4);
+    for (int i = 0; i < 4; ++i) QVERIFY(std::abs(mono[i] - expected[i]) < 1e-6f);
+    monitorStereo.clear(); // No producer is active during these synchronous tests.
+
+    // Output mixing runs without an input; mono is duplicated to stereo, and
+    // a partial read leaves the callback's contribution in the remaining frames.
+    const float source[] = {0.2f, -0.3f};
+    QCOMPARE(sourceMono.write(source, 2, 1), 2);
+    float output[8] = {99, 99, 99, 99, 99, 99, 99, 99};
+    engine.processAudioBlock(nullptr, 0, output, 2, 4);
+    QCOMPARE(lastInChannels, 0);
+    QCOMPARE(lastOutChannels, 2);
+    const float mixed[] = {0.3f, 0.3f, -0.2f, -0.2f, 0.1f, 0.1f, 0.1f, 0.1f};
+    for (int i = 0; i < 8; ++i) QVERIFY(std::abs(output[i] - mixed[i]) < 1e-6f);
+    QCOMPARE(sourceMono.availableRead(), 0);
+    QCOMPARE(captureMono.availableRead(), 0);
+
+    // Duplex fans the same input to independent clients while mixing output.
+    QCOMPARE(sourceMono.write(source, 2, 1), 2);
+    engine.processAudioBlock(input, 2, output, 2, 4);
+    for (int i = 0; i < 8; ++i) QVERIFY(std::abs(output[i] - mixed[i]) < 1e-6f);
+    QCOMPARE(captureMono.availableRead(), 4);
+    QCOMPARE(monitorStereo.availableRead(), 4);
+    QCOMPARE(xruns.size(), 1);
 }
 
 void SoundcoreTests::testSampleRateConverterBackpressure()
@@ -1351,6 +1438,12 @@ void SoundcoreTests::testRecordingModeAndProjectUi()
     QTemporaryDir dir;
     QVERIFY(dir.isValid());
     MainWindow window;
+    auto* status = window.findChild<QLabel*>("applicationStatus");
+    QVERIFY(status);
+    AudioEngine::instance().xrunOccurred();
+    QVERIFY(status->text().contains("overrun or underrun"));
+    AudioEngine::instance().errorOccurred("audio test error");
+    QVERIFY(status->text().contains("audio test error"));
     auto* rec = window.findChild<AudacityIntegration*>();
     auto* widget = window.findChild<RecordModeWidget*>();
     QVERIFY(rec);

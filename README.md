@@ -37,6 +37,7 @@ A unified Linux desktop application combining a **4-deck DJ mixing engine** and 
 - **Audio Engine** using PortAudio duplex/output fallback, a `RingBuffer` utility, `libsoxr` resampling, and `FFmpeg` codecs. Recording and DJ mix encoding currently allocate and perform I/O in audio callbacks, so real-time safety and low-latency performance are not guaranteed.
 - Mono device output is the average of the processed left and right channels in both DJ and recording modes; out-of-phase stereo content can cancel. DJ mix recordings remain stereo.
 - `RingBuffer` is a single-producer/single-consumer utility: reading, peeking and RMS inspection must share one consumer; clearing or destroying it requires both sides to stop. Full buffers accept only available frames rather than overwriting unread audio.
+- Device-facing audio clients can receive input or mix output via their own ring buffers. Arbitrary client-to-client routing is not implemented; capture-buffer overflow reports an xrun and can drop incoming frames.
 - **Settings Persistence** via INI configuration (`~/.config/SoundcoreEngine/settings.ini`)
 - **GPLv3** open-source license
 

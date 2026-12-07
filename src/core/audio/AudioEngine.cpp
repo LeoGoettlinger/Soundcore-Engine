@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <limits>
 #include <vector>
 
 struct AudioEngine::Impl {
@@ -23,6 +24,7 @@ struct AudioEngine::Impl {
     SampleRateConverter* src = nullptr;
     bool initialized = false;
     std::atomic<bool> running{false};
+    std::atomic<bool> clientXrunPending{false};
     std::atomic<float> rmsLeft{0.0f};
     std::atomic<float> rmsRight{0.0f};
     std::atomic<int> testToneSamplesLeft{0};
@@ -319,15 +321,18 @@ void AudioEngine::unregisterClient(int clientId)
 
 bool AudioEngine::connectClients(int sourceId, int destId)
 {
-    QMutexLocker locker(&pimpl->clientsMutex);
-    return pimpl->clients.contains(sourceId) && pimpl->clients.contains(destId);
+    Q_UNUSED(sourceId);
+    Q_UNUSED(destId);
+    emit errorOccurred(tr("Client-to-client audio routing is not supported."));
+    return false;
 }
 
 bool AudioEngine::disconnectClients(int sourceId, int destId)
 {
     Q_UNUSED(sourceId);
     Q_UNUSED(destId);
-    return true;
+    emit errorOccurred(tr("Client-to-client audio routing is not supported."));
+    return false;
 }
 
 int AudioEngine::registerAudioCallback(AudioCallback cb)
@@ -448,7 +453,13 @@ void AudioEngine::processAudio(const float* input, float* output, unsigned long 
 {
     const int outChannels = (m_outputParams.device != paNoDevice) ? m_outputParams.channelCount : 0;
     const int inChannels = (m_inputParams.device != paNoDevice) ? m_inputParams.channelCount : 0;
+    processAudioBlock(input, inChannels, output, outChannels, frames);
+}
 
+void AudioEngine::processAudioBlock(const float* input, int inChannels, float* output,
+                                    int outChannels, unsigned long frames)
+{
+    if (frames == 0 || frames > static_cast<unsigned long>(std::numeric_limits<int>::max())) return;
     if (output && outChannels > 0) {
         std::fill(output, output + frames * outChannels, 0.0f);
     }
@@ -460,30 +471,39 @@ void AudioEngine::processAudio(const float* input, float* output, unsigned long 
         it.value()(input, inChannels, output, outChannels, static_cast<int>(frames), m_sampleRate);
     }
 
-    // 2. Mix RingBuffer clients additively
-    if (output && outChannels > 0 && !pimpl->clients.isEmpty()) {
-        size_t needed = static_cast<size_t>(frames) * outChannels;
-        if (pimpl->scratchBuffer.size() < needed) {
-            pimpl->scratchBuffer.resize(needed, 0.0f);
+    // 2. RingBuffer clients: output mixing and input capture are independent.
+    // In particular, an input-only PortAudio stream has no output buffer.
+    const bool hasOutput = output && outChannels > 0;
+    const bool hasInput = input && inChannels > 0;
+    const size_t needed = hasOutput ? static_cast<size_t>(frames) * outChannels : 0;
+    if (hasOutput && !pimpl->clients.isEmpty() && pimpl->scratchBuffer.size() < needed)
+        pimpl->scratchBuffer.resize(needed, 0.0f);
+    bool inputOverflow = false;
+    for (auto it = pimpl->clients.begin(); it != pimpl->clients.end(); ++it) {
+        const AudioClient& client = it.value();
+        if (hasOutput && client.outputBuffer) {
+            int readFrames = client.outputBuffer->read(pimpl->scratchBuffer.data(),
+                                                       static_cast<int>(frames),
+                                                       client.outputBuffer->channels(),
+                                                       outChannels);
+            const size_t total = static_cast<size_t>(readFrames) * outChannels;
+            for (size_t i = 0; i < total; ++i)
+                output[i] += pimpl->scratchBuffer[i];
         }
-        for (auto it = pimpl->clients.begin(); it != pimpl->clients.end(); ++it) {
-            AudioClient& client = it.value();
-            if (client.outputBuffer) {
-                std::fill(pimpl->scratchBuffer.begin(), pimpl->scratchBuffer.begin() + needed, 0.0f);
-                int readFrames = client.outputBuffer->read(pimpl->scratchBuffer.data(),
-                                                           static_cast<int>(frames),
-                                                           client.outputBuffer->channels(),
-                                                           outChannels);
-                size_t total = static_cast<size_t>(readFrames) * outChannels;
-                for (size_t i = 0; i < total; ++i) {
-                    output[i] += pimpl->scratchBuffer[i];
-                }
-            }
-            if (input && inChannels > 0 && client.inputBuffer &&
-                (client.type == ClientType::Recorder || client.type == ClientType::Monitor)) {
-                client.inputBuffer->write(input, static_cast<int>(frames), inChannels);
-            }
+        if (hasInput && client.inputBuffer &&
+            (client.type == ClientType::Recorder || client.type == ClientType::Monitor)) {
+            const int written = client.inputBuffer->write(input, static_cast<int>(frames), inChannels);
+            inputOverflow |= written < static_cast<int>(frames);
         }
+    }
+    // Avoid flooding the UI queue when a client remains full. Device xruns use
+    // the same signal; like that path, delivery is queued from the audio thread.
+    if (inputOverflow && !pimpl->clientXrunPending.exchange(true, std::memory_order_relaxed)) {
+        const bool queued = QMetaObject::invokeMethod(this, [this]() {
+            pimpl->clientXrunPending.store(false, std::memory_order_relaxed);
+            emit xrunOccurred();
+        }, Qt::QueuedConnection);
+        if (!queued) pimpl->clientXrunPending.store(false, std::memory_order_relaxed);
     }
 
     // 3. Test tone generator (additive)
