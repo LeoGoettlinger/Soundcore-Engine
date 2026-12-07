@@ -17,6 +17,8 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <new>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -43,6 +45,7 @@ struct Biquad {
 
     void setLowShelf(double sampleRate, double freq, double gainDb)
     {
+        freq = std::clamp(freq, 20.0, sampleRate * 0.45);
         double A = std::pow(10.0, gainDb / 40.0);
         double w0 = 2.0 * M_PI * freq / sampleRate;
         double cosw0 = std::cos(w0);
@@ -60,6 +63,7 @@ struct Biquad {
 
     void setHighShelf(double sampleRate, double freq, double gainDb)
     {
+        freq = std::clamp(freq, 20.0, sampleRate * 0.45);
         double A = std::pow(10.0, gainDb / 40.0);
         double w0 = 2.0 * M_PI * freq / sampleRate;
         double cosw0 = std::cos(w0);
@@ -77,6 +81,7 @@ struct Biquad {
 
     void setPeaking(double sampleRate, double freq, double q, double gainDb)
     {
+        freq = std::clamp(freq, 20.0, sampleRate * 0.45);
         double A = std::pow(10.0, gainDb / 40.0);
         double w0 = 2.0 * M_PI * freq / sampleRate;
         double cosw0 = std::cos(w0);
@@ -130,11 +135,24 @@ struct EffectSlot {
     float feedback = 0.4f;
     std::vector<float> delayBuf;
     size_t delayWritePos = 0;
+    size_t historyFrames = 0;
+    size_t delaySamples = 1;
     double lfoPhase = 0.0;
     float compressorEnvelope = 0.0f;
     float compressorAttack = 0.0f;
     float compressorRelease = 0.0f;
     Biquad filter;
+
+    // Reset the logical history in constant time; old delay cells cannot be
+    // read until enough new samples have overwritten them.
+    void resetHistory()
+    {
+        delayWritePos = 0;
+        historyFrames = 0;
+        lfoPhase = 0.0;
+        compressorEnvelope = 0.0f;
+        filter.reset();
+    }
 };
 
 struct DeckState {
@@ -144,6 +162,7 @@ struct DeckState {
     double durationSeconds = 0.0;
     double bpm = 120.0;
     int sampleRate = 48000;
+    double processingRate = 48000.0;
     int channels = 2;
     std::vector<float> samples; // interleaved stereo
     QVector<float> peaks;
@@ -161,7 +180,7 @@ struct DeckState {
     Biquad bqMid;
     Biquad bqHigh;
 
-    float filterFreq = 1000.0f;
+    float filterFreq = 20000.0f;
     float filterRes = 0.0f;
     bool filterActive = false;
     Biquad bqFilter;
@@ -284,10 +303,7 @@ MixxxIntegration::MixxxIntegration(QObject* parent)
     : QObject(parent), pimpl(std::make_unique<Impl>())
 {
     for (auto& d : pimpl->decks) {
-        d.updateEqFilters(48000.0);
-        for (auto& fx : d.effects) {
-            fx.delayBuf.resize(48000 * 2, 0.0f);
-        }
+        d.updateEqFilters(d.processingRate);
     }
 }
 
@@ -432,6 +448,7 @@ bool MixxxIntegration::loadTrack(int deck, const QString& filePath)
         d.bqMid.reset();
         d.bqHigh.reset();
         d.bqFilter.reset();
+        for (auto& fx : d.effects) fx.resetHistory();
         d.loopEnabled = false;
         d.loopStart = 0.0;
         d.loopEnd = 1.0;
@@ -634,7 +651,7 @@ void MixxxIntegration::setEq(int deck, float high, float mid, float low)
         d.eqHigh = high;
         d.eqMid = mid;
         d.eqLow = low;
-        d.updateEqFilters(d.sampleRate > 0 ? d.sampleRate : 48000.0);
+        d.updateEqFilters(d.processingRate);
     }
     emit deckEqChanged(deck, high, mid, low);
 }
@@ -648,7 +665,7 @@ void MixxxIntegration::setFilter(int deck, float frequency, float resonance)
         auto& d = pimpl->decks[deck - 1];
         d.filterFreq = qBound(20.0f, frequency, 20000.0f);
         d.filterRes = qBound(0.0f, resonance, 1.0f);
-        d.updateFilter(d.sampleRate > 0 ? d.sampleRate : 48000.0);
+        d.updateFilter(d.processingRate);
     }
 }
 
@@ -907,37 +924,91 @@ bool MixxxIntegration::enableEffect(int deck, int effectSlot, const QString& eff
         (!effectName.isEmpty() && !availableEffects().contains(effectName)))
         return false;
 
-    QMutexLocker locker(&pimpl->mutex);
-    auto& slot = pimpl->decks[deck - 1].effects[effectSlot - 1];
-    slot.name = effectName;
-    slot.enabled = !effectName.isEmpty();
-    std::fill(slot.delayBuf.begin(), slot.delayBuf.end(), 0.0f);
-    slot.delayWritePos = 0;
-    slot.compressorEnvelope = 0.0f;
-    slot.filter.setLowPass(48000.0, 1200.0, 1.2);
+    // Allocate outside the audio callback. The capacities cover the longest
+    // delay at every supported output rate (up to 768 kHz).
+    std::vector<float> buffer;
+    try {
+        if (effectName == "Delay" || effectName == "Reverb")
+            buffer.resize((384000 + 1) * 2);
+        else if (effectName == "Flanger" || effectName == "Phaser")
+            buffer.resize((6912 + 2) * 2);
+    } catch (const std::bad_alloc&) {
+        emit errorOccurred(tr("Not enough memory to enable the effect."));
+        return false;
+    } catch (const std::length_error&) {
+        emit errorOccurred(tr("Effect buffer is too large."));
+        return false;
+    }
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        auto& slot = pimpl->decks[deck - 1].effects[effectSlot - 1];
+        slot.name = effectName;
+        slot.enabled = !effectName.isEmpty();
+        slot.delayBuf.swap(buffer);
+        slot.resetHistory();
+    }
+    emit deckEffectChanged(deck, effectSlot, effectName, !effectName.isEmpty());
     return true;
 }
 
 void MixxxIntegration::setEffectBypass(int deck, int effectSlot, bool bypass)
 {
-    if (deck < 1 || deck > 4 || effectSlot < 1 || effectSlot > 4)
-        return;
-    QMutexLocker locker(&pimpl->mutex);
-    pimpl->decks[deck - 1].effects[effectSlot - 1].enabled = !bypass && !pimpl->decks[deck - 1].effects[effectSlot - 1].name.isEmpty();
+    if (deck < 1 || deck > 4 || effectSlot < 1 || effectSlot > 4) return;
+    QString name;
+    bool enabled;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        auto& fx = pimpl->decks[deck - 1].effects[effectSlot - 1];
+        name = fx.name;
+        enabled = !bypass && !name.isEmpty();
+        if (fx.enabled == enabled) return;
+        fx.enabled = enabled;
+        // A bypassed effect must not replay stale audio when re-enabled.
+        if (enabled) fx.resetHistory();
+    }
+    emit deckEffectChanged(deck, effectSlot, name, enabled);
 }
 
 void MixxxIntegration::setEffectParameter(int deck, int effectSlot, const QString& param, float value)
 {
-    if (!std::isfinite(value)) return;
-    if (deck < 1 || deck > 4 || effectSlot < 1 || effectSlot > 4)
-        return;
+    if (!std::isfinite(value) || deck < 1 || deck > 4 || effectSlot < 1 || effectSlot > 4) return;
     value = qBound(0.0f, value, 1.0f);
+    QString name;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        auto& slot = pimpl->decks[deck - 1].effects[effectSlot - 1];
+        if (param.compare("Mix", Qt::CaseInsensitive) == 0) { name = "Mix"; slot.mix = value; }
+        else if (param.compare("Depth", Qt::CaseInsensitive) == 0) { name = "Depth"; slot.depth = value; }
+        else if (param.compare("Rate", Qt::CaseInsensitive) == 0) { name = "Rate"; slot.rate = value; }
+        else if (param.compare("Feedback", Qt::CaseInsensitive) == 0) { name = "Feedback"; slot.feedback = value; }
+    }
+    if (!name.isEmpty()) emit deckEffectParameterChanged(deck, effectSlot, name, value);
+}
+
+float MixxxIntegration::effectParameter(int deck, int effectSlot, const QString& param) const
+{
+    if (deck < 1 || deck > 4 || effectSlot < 1 || effectSlot > 4) return 0.0f;
     QMutexLocker locker(&pimpl->mutex);
-    auto& slot = pimpl->decks[deck - 1].effects[effectSlot - 1];
-    if (param.compare("Mix", Qt::CaseInsensitive) == 0) slot.mix = value;
-    else if (param.compare("Depth", Qt::CaseInsensitive) == 0) slot.depth = value;
-    else if (param.compare("Rate", Qt::CaseInsensitive) == 0) slot.rate = value;
-    else if (param.compare("Feedback", Qt::CaseInsensitive) == 0) slot.feedback = value;
+    const auto& slot = pimpl->decks[deck - 1].effects[effectSlot - 1];
+    if (param.compare("Mix", Qt::CaseInsensitive) == 0) return slot.mix;
+    if (param.compare("Depth", Qt::CaseInsensitive) == 0) return slot.depth;
+    if (param.compare("Rate", Qt::CaseInsensitive) == 0) return slot.rate;
+    if (param.compare("Feedback", Qt::CaseInsensitive) == 0) return slot.feedback;
+    return 0.0f;
+}
+
+QString MixxxIntegration::effectName(int deck, int effectSlot) const
+{
+    if (deck < 1 || deck > 4 || effectSlot < 1 || effectSlot > 4) return {};
+    QMutexLocker locker(&pimpl->mutex);
+    return pimpl->decks[deck - 1].effects[effectSlot - 1].name;
+}
+
+bool MixxxIntegration::isEffectEnabled(int deck, int effectSlot) const
+{
+    if (deck < 1 || deck > 4 || effectSlot < 1 || effectSlot > 4) return false;
+    QMutexLocker locker(&pimpl->mutex);
+    return pimpl->decks[deck - 1].effects[effectSlot - 1].enabled;
 }
 
 bool MixxxIntegration::startRecording(const QString& filePath)
@@ -1049,6 +1120,13 @@ void MixxxIntegration::renderFrames(float* output, int frames, int outChannels, 
                 continue;
 
             const size_t totalFrames = d.samples.size() / d.channels;
+            if (std::abs(d.processingRate - sampleRate) > 0.5) {
+                d.processingRate = sampleRate;
+                d.updateEqFilters(sampleRate);
+                d.updateFilter(sampleRate);
+                d.bqLow.reset(); d.bqMid.reset(); d.bqHigh.reset(); d.bqFilter.reset();
+                for (auto& fx : d.effects) fx.resetHistory();
+            }
 
             float cfGain = (deckIdx % 2 == 0) ? gainA : gainB;
             float deckGain = d.volume * cfGain;
@@ -1059,10 +1137,14 @@ void MixxxIntegration::renderFrames(float* output, int frames, int outChannels, 
             const double loopEndFrame = d.loopEnd * static_cast<double>(totalFrames);
             const double loopLength = loopEndFrame - loopStartFrame;
             for (auto& fx : d.effects) {
-                if (fx.enabled && fx.name == "Compressor") {
-                    const double sr = std::isfinite(sampleRate) ? std::max(1.0, sampleRate) : 48000.0;
-                    fx.compressorAttack = static_cast<float>(std::exp(-1.0 / (sr * 0.003)));
-                    fx.compressorRelease = static_cast<float>(std::exp(-1.0 / (sr * (0.05 + fx.rate * 0.45))));
+                if (!fx.enabled) continue;
+                if (fx.name == "Compressor") {
+                    fx.compressorAttack = static_cast<float>(std::exp(-1.0 / (sampleRate * 0.003)));
+                    fx.compressorRelease = static_cast<float>(std::exp(-1.0 / (sampleRate * (0.05 + fx.rate * 0.45))));
+                } else if (fx.name == "Filter") {
+                    fx.filter.setLowPass(sampleRate, 150.0 + fx.rate * 15000.0, 0.8 + fx.depth * 5.0);
+                } else if (fx.name == "Delay" || fx.name == "Reverb") {
+                    fx.delaySamples = std::max<size_t>(1, static_cast<size_t>((0.05 + fx.rate * 0.45) * sampleRate));
                 }
             }
 
@@ -1099,15 +1181,15 @@ void MixxxIntegration::renderFrames(float* output, int frames, int outChannels, 
                     if (!fx.enabled) continue;
                     if (fx.name == "Delay" || fx.name == "Reverb") {
                         size_t bufFrames = fx.delayBuf.size() / 2;
-                        size_t delaySamples = std::max<size_t>(1, static_cast<size_t>((0.05f + fx.rate * 0.45f) * 48000.0f));
-                        delaySamples = std::min(delaySamples, bufFrames - 1);
+                        size_t delaySamples = std::min(fx.delaySamples, bufFrames - 1);
                         size_t readPos = (fx.delayWritePos + bufFrames - delaySamples) % bufFrames;
-                        float dL = fx.delayBuf[readPos * 2];
-                        float dR = fx.delayBuf[readPos * 2 + 1];
+                        float dL = fx.historyFrames >= delaySamples ? fx.delayBuf[readPos * 2] : 0.0f;
+                        float dR = fx.historyFrames >= delaySamples ? fx.delayBuf[readPos * 2 + 1] : 0.0f;
                         float fb = std::min(0.85f, fx.feedback);
                         fx.delayBuf[fx.delayWritePos * 2] = sL + dL * fb;
                         fx.delayBuf[fx.delayWritePos * 2 + 1] = sR + dR * fb;
                         fx.delayWritePos = (fx.delayWritePos + 1) % bufFrames;
+                        fx.historyFrames = std::min(fx.historyFrames + 1, bufFrames - 1);
                         sL = sL * (1.0f - fx.mix) + dL * fx.mix;
                         sR = sR * (1.0f - fx.mix) + dR * fx.mix;
                     } else if (fx.name == "Bitcrusher") {
@@ -1130,11 +1212,12 @@ void MixxxIntegration::renderFrames(float* output, int frames, int outChannels, 
                         size_t delaySamples = static_cast<size_t>((0.001 + lfo * 0.008 * fx.depth) * sampleRate);
                         delaySamples = std::clamp<size_t>(delaySamples, 1, bufFrames - 1);
                         size_t readPos = (fx.delayWritePos + bufFrames - delaySamples) % bufFrames;
-                        float dL = fx.delayBuf[readPos * 2];
-                        float dR = fx.delayBuf[readPos * 2 + 1];
+                        float dL = fx.historyFrames >= delaySamples ? fx.delayBuf[readPos * 2] : 0.0f;
+                        float dR = fx.historyFrames >= delaySamples ? fx.delayBuf[readPos * 2 + 1] : 0.0f;
                         fx.delayBuf[fx.delayWritePos * 2] = sL + dL * fx.feedback * 0.5f;
                         fx.delayBuf[fx.delayWritePos * 2 + 1] = sR + dR * fx.feedback * 0.5f;
                         fx.delayWritePos = (fx.delayWritePos + 1) % bufFrames;
+                        fx.historyFrames = std::min(fx.historyFrames + 1, bufFrames - 1);
                         sL = sL * (1.0f - fx.mix * 0.5f) + dL * (fx.mix * 0.5f);
                         sR = sR * (1.0f - fx.mix * 0.5f) + dR * (fx.mix * 0.5f);
                     } else if (fx.name == "Compressor") {
@@ -1150,7 +1233,6 @@ void MixxxIntegration::renderFrames(float* output, int frames, int outChannels, 
                         sL *= wetGain;
                         sR *= wetGain;
                     } else if (fx.name == "Filter") {
-                        fx.filter.setLowPass(sampleRate, 150.0 + fx.rate * 15000.0, 0.8 + fx.depth * 5.0);
                         float fL = fx.filter.process(sL, 0);
                         float fR = fx.filter.process(sR, 1);
                         sL = sL * (1.0f - fx.mix) + fL * fx.mix;

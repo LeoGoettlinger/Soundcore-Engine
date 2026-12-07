@@ -32,6 +32,8 @@ private:
     int m_deckNumber;
     MixxxIntegration* m_mixxx;
     QMap<int, QWidget*> m_slotWidgets;
+    QMap<int, QComboBox*> m_effectCombos;
+    QMap<int, QPushButton*> m_effectToggles;
     QMap<int, QMap<QString, QSlider*>> m_paramSliders;
 };
 

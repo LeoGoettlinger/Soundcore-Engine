@@ -137,6 +137,7 @@ Configurable sections in **Settings**:
 ## Limitations and Mixcast 4 mapping
 
 - Live broadcasting, separate headphone cue output and DJ controller mappings are not implemented. The Live Stream button is disabled; the application does not report a broadcast as active.
+- DJ effects are simplified: Reverb uses the delay algorithm and Phaser uses the flanger algorithm. Delay tails are cleared when loading a track, re-enabling the effect, or changing the output sample rate. Each active Delay/Reverb slot reserves about 3 MB for the supported sample-rate range.
 - Clip splitting and joining are not implemented. Existing cut/paste and effects modify track samples and are undoable, not non-destructive clip edits.
 - Native Audacity project files cannot be opened or saved. Older Soundcore files that used the `.aup3` extension are supported only when they match Soundcore's own schema.
 - Project and device sample rates must match during recording/playback; mismatches stop transport with an error. Export resampling is supported.

@@ -29,6 +29,7 @@
 #include "ui/StreamingBrowser.h"
 #include "ui/DjModeWidget.h"
 #include "ui/DeckWidget.h"
+#include "ui/EffectsPanel.h"
 #include "ui/MainWindow.h"
 #include "ui/RecordModeWidget.h"
 #include "ui/TrackHeaderWidget.h"
@@ -87,6 +88,7 @@ private slots:
     void testAudioEncoderFinalization();
     void testMixxxDjEngine();
     void testDjTransportAndUi();
+    void testDjEffectsRatesAndUi();
     void testUnsupportedOperationsAndCompressor();
     void testAudacityRecordingAndSqliteRoundTrip();
     void testProjectSafety();
@@ -536,6 +538,140 @@ void SoundcoreTests::testDjTransportAndUi()
     for (const auto& event : stopped)
         QVERIFY(event[0].toInt() != 1 || event[1].toBool());
     dj.stop(1);
+    dj.shutdown();
+}
+
+void SoundcoreTests::testDjEffectsRatesAndUi()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    constexpr int inputRate = 48000;
+    std::vector<float> pulse(inputRate * 2 * 2, 0.0f);
+    pulse[100 * 2] = pulse[100 * 2 + 1] = 0.8f;
+    const QString pulsePath = dir.filePath("pulse.wav");
+    const QString silencePath = dir.filePath("silence.wav");
+    QVERIFY(AudioEncoder::encodeBuffer(pulsePath, "WAV", pulse, inputRate, 2, 16));
+    QVERIFY(AudioEncoder::encodeBuffer(silencePath, "WAV", std::vector<float>(pulse.size(), 0.0f), inputRate, 2, 16));
+    MixxxIntegration dj;
+    QVERIFY(dj.initialize());
+    dj.setCrossfader(-1.0f);
+    dj.setMasterVolume(0.8f);
+    dj.setVolume(1, 1.0f);
+
+    // Delays are measured in seconds at the output rate, not fixed 48 kHz.
+    for (int sr : {44100, 48000, 96000, 192000}) {
+        QVERIFY(dj.loadTrack(1, pulsePath));
+        QVERIFY(dj.enableEffect(1, 1, "Delay"));
+        dj.setEffectParameter(1, 1, "Mix", 1.0f);
+        dj.setEffectParameter(1, 1, "Rate", 0.0f);
+        dj.setEffectParameter(1, 1, "Feedback", 0.0f);
+        dj.play(1);
+        const int count = static_cast<int>(sr * 0.08);
+        std::vector<float> out(count * 2, 0.0f);
+        dj.renderFrames(out.data(), count, 2, sr);
+        int peak = 0;
+        for (int i = 1; i < count; ++i)
+            if (std::abs(out[i * 2]) > std::abs(out[peak * 2])) peak = i;
+        const int expected = qRound((100.0 / inputRate + 0.05) * sr);
+        QVERIFY(std::abs(peak - expected) <= 3);
+        QVERIFY(std::abs(out[peak * 2]) > 0.2f);
+    }
+    // The maximum 0.5 second delay must fit a high-rate output buffer.
+    QVERIFY(dj.loadTrack(1, pulsePath));
+    dj.setEffectParameter(1, 1, "Rate", 1.0f);
+    dj.play(1);
+    const int highFrames = static_cast<int>(192000 * 0.52);
+    std::vector<float> highOut(highFrames * 2, 0.0f);
+    dj.renderFrames(highOut.data(), highFrames, 2, 192000);
+    const int highExpected = 400 + 96000;
+    QVERIFY(std::abs(highOut[highExpected * 2]) > 0.2f);
+
+    // Old delay contents are never replayed into a newly loaded track.
+    QVERIFY(dj.loadTrack(1, pulsePath));
+    dj.setEffectParameter(1, 1, "Rate", 0.0f);
+    dj.play(1);
+    std::vector<float> first(200 * 2, 0.0f);
+    dj.renderFrames(first.data(), 200, 2, 48000);
+    QVERIFY(dj.loadTrack(1, silencePath));
+    dj.play(1);
+    std::vector<float> silence(6000 * 2, 0.0f);
+    dj.renderFrames(silence.data(), 6000, 2, 48000);
+    QVERIFY(std::all_of(silence.cbegin(), silence.cend(), [](float v) { return std::abs(v) < 1e-6f; }));
+
+    // Bypass/re-enable and output-rate changes likewise discard old tails.
+    QVERIFY(dj.loadTrack(1, pulsePath));
+    dj.play(1);
+    dj.renderFrames(first.data(), 200, 2, 48000);
+    dj.setEffectBypass(1, 1, true);
+    dj.setEffectBypass(1, 1, false);
+    std::fill(silence.begin(), silence.end(), 0.0f);
+    dj.renderFrames(silence.data(), 6000, 2, 48000);
+    QVERIFY(std::all_of(silence.cbegin(), silence.cend(), [](float v) { return std::abs(v) < 1e-6f; }));
+    QVERIFY(dj.loadTrack(1, pulsePath));
+    dj.play(1);
+    dj.renderFrames(first.data(), 200, 2, 48000);
+    std::fill(silence.begin(), silence.end(), 0.0f);
+    dj.renderFrames(silence.data(), 6000, 2, 96000);
+    QVERIFY(std::all_of(silence.cbegin(), silence.cend(), [](float v) { return std::abs(v) < 1e-6f; }));
+
+    // EQ coefficients follow the output rate, rather than the rate at which
+    // the deck's file was decoded. Compare boosted-to-flat gain at both rates.
+    QVERIFY(dj.enableEffect(1, 1, ""));
+    const QString eqPath = dir.filePath("eq.wav");
+    QVERIFY(AudioEncoder::encodeBuffer(eqPath, "WAV", makeSineStereo(inputRate, 0.4, 6000, 0.2f), inputRate, 2, 16));
+    dj.setMasterVolume(0.2f);
+    auto measure = [&](int sr, float high) {
+        dj.setEq(1, high, 1.0f, 1.0f);
+        if (!dj.loadTrack(1, eqPath)) return -1.0;
+        dj.play(1);
+        const int frames = static_cast<int>(sr * 0.2);
+        std::vector<float> output(frames * 2, 0.0f);
+        dj.renderFrames(output.data(), frames, 2, sr);
+        double sum = 0;
+        for (int i = frames / 2; i < frames; ++i) sum += output[i * 2] * output[i * 2];
+        return std::sqrt(sum / (frames / 2));
+    };
+    const double dry48 = measure(48000, 1.0f), boosted48 = measure(48000, 2.0f);
+    const double dry96 = measure(96000, 1.0f), boosted96 = measure(96000, 2.0f);
+    QVERIFY(dry48 > 0.001 && dry96 > 0.001);
+    const double gain48 = boosted48 / dry48, gain96 = boosted96 / dry96;
+    QVERIFY(gain48 > 1.5);
+    QVERIFY(std::abs(gain48 - gain96) / gain48 < 0.15);
+    dj.setEq(1, 1.0f, 1.0f, 1.0f);
+
+    // A fresh rack must allow effect selection and show actual engine values.
+    dj.setEffectParameter(1, 1, "Rate", 0.73f);
+    EffectRackWidget rack(1, &dj);
+    auto* combo = rack.findChild<QComboBox*>("effectSelect1");
+    auto* toggle = rack.findChild<QPushButton*>("effectToggle1");
+    auto* feedback = rack.findChild<QSlider*>("effect1Feedback");
+    auto* rate = rack.findChild<QSlider*>("effect1Rate");
+    QVERIFY(combo && toggle && feedback && rate);
+    auto* defaultFeedback = rack.findChild<QSlider*>("effect2Feedback");
+    QVERIFY(defaultFeedback);
+    QCOMPARE(defaultFeedback->value(), 40);
+    QVERIFY(combo->isEnabled());
+    QVERIFY(!toggle->isEnabled());
+    QCOMPARE(feedback->value(), 0); // The engine's existing setting, not a UI default.
+    QCOMPARE(rate->value(), 73);
+    combo->setCurrentIndex(combo->findData("Delay"));
+    QVERIFY(toggle->isEnabled());
+    QVERIFY(toggle->isChecked());
+    QCOMPARE(dj.effectName(1, 1), QString("Delay"));
+    QVERIFY(dj.isEffectEnabled(1, 1));
+    feedback->setValue(30);
+    QVERIFY(std::abs(dj.effectParameter(1, 1, "Feedback") - 0.3f) < 1e-6f);
+    dj.setEffectParameter(1, 1, "feedback", 0.25f);
+    QCOMPARE(feedback->value(), 25);
+    dj.setEffectBypass(1, 1, true);
+    QVERIFY(!toggle->isChecked());
+    QVERIFY(combo->isEnabled());
+    QVERIFY(dj.enableEffect(1, 1, "Filter"));
+    QCOMPARE(combo->currentData().toString(), QString("Filter"));
+    QVERIFY(toggle->isChecked());
+    combo->setCurrentIndex(0);
+    QVERIFY(dj.effectName(1, 1).isEmpty());
+    QVERIFY(!toggle->isEnabled());
     dj.shutdown();
 }
 

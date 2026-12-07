@@ -7,14 +7,35 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSlider>
+#include <QSignalBlocker>
 #include <QTabWidget>
 #include <QVBoxLayout>
 #include <QDebug>
+#include <algorithm>
 
 EffectRackWidget::EffectRackWidget(int deckNumber, MixxxIntegration* mixxx, QWidget* parent)
     : QWidget(parent), m_deckNumber(deckNumber), m_mixxx(mixxx)
 {
     setupUi();
+    if (m_mixxx) {
+        connect(m_mixxx, &MixxxIntegration::deckEffectChanged, this, [this](int deck, int slot, const QString& name, bool enabled) {
+            if (deck != m_deckNumber || !m_effectCombos.contains(slot)) return;
+            auto* combo = m_effectCombos[slot];
+            auto* toggle = m_effectToggles[slot];
+            const QSignalBlocker comboBlocker(combo), toggleBlocker(toggle);
+            combo->setCurrentIndex(std::max(0, combo->findData(name)));
+            toggle->setEnabled(!name.isEmpty());
+            toggle->setChecked(enabled);
+        });
+        connect(m_mixxx, &MixxxIntegration::deckEffectParameterChanged, this,
+                [this](int deck, int slot, const QString& parameter, float value) {
+            if (deck != m_deckNumber || !m_paramSliders.contains(slot)) return;
+            auto* slider = m_paramSliders[slot].value(parameter, nullptr);
+            if (!slider) return;
+            const QSignalBlocker blocker(slider);
+            slider->setValue(qRound(value * 100.0f));
+        });
+    }
 }
 
 EffectRackWidget::~EffectRackWidget() = default;
@@ -41,44 +62,51 @@ void EffectRackWidget::setupUi()
 
     for (int slot = 1; slot <= 4; ++slot) {
         auto* group = new QGroupBox(tr("Slot %1").arg(slot), container);
-        group->setCheckable(true);
-        group->setChecked(false);
-        connect(group, &QGroupBox::toggled, this, [this, slot](bool checked) {
-            if (m_mixxx) {
-                m_mixxx->setEffectBypass(m_deckNumber, slot, !checked);
-            }
-            emit effectEnabledChanged(slot, checked);
-        });
-
+        group->setObjectName(QString("effectSlot%1").arg(slot));
         auto* vLayout = new QVBoxLayout(group);
         vLayout->setContentsMargins(6, 8, 6, 6);
         vLayout->setSpacing(4);
 
         auto* hLayout = new QHBoxLayout();
         QComboBox* combo = new QComboBox(group);
+        combo->setObjectName(QString("effectSelect%1").arg(slot));
         combo->addItem(tr("None"), "");
-        QStringList effects = m_mixxx ? m_mixxx->availableEffects()
-                                      : QStringList{"Filter", "Flanger", "Phaser", "Reverb", "Delay", "Bitcrusher", "Distortion"};
-        for (const QString& fx : effects) {
-            combo->addItem(fx, fx);
-        }
-        connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, slot, combo, group](int idx) {
-            QString effectName = combo->itemData(idx).toString();
-            bool hasFx = !effectName.isEmpty();
-            if (m_mixxx) {
-                m_mixxx->enableEffect(m_deckNumber, slot, effectName);
-            }
-            group->blockSignals(true);
-            group->setChecked(hasFx);
-            group->blockSignals(false);
-            if (m_mixxx) {
-                m_mixxx->setEffectBypass(m_deckNumber, slot, !hasFx);
-            }
-            emit effectEnabledChanged(slot, hasFx);
-        });
+        QStringList effects = m_mixxx ? m_mixxx->availableEffects() : QStringList{};
+        for (const QString& fx : effects) combo->addItem(fx, fx);
+        if (m_mixxx) combo->setCurrentIndex(std::max(0, combo->findData(m_mixxx->effectName(m_deckNumber, slot))));
+        else combo->setEnabled(false);
+        m_effectCombos[slot] = combo;
         hLayout->addWidget(combo, 1);
+
+        auto* toggle = new QPushButton(tr("ON"), group);
+        toggle->setObjectName(QString("effectToggle%1").arg(slot));
+        toggle->setCheckable(true);
+        toggle->setEnabled(m_mixxx && !m_mixxx->effectName(m_deckNumber, slot).isEmpty());
+        toggle->setChecked(m_mixxx && m_mixxx->isEffectEnabled(m_deckNumber, slot));
+        toggle->setToolTip(tr("Enable or bypass this effect"));
+        m_effectToggles[slot] = toggle;
+        hLayout->addWidget(toggle);
         vLayout->addLayout(hLayout);
 
+        connect(toggle, &QPushButton::toggled, this, [this, slot](bool checked) {
+            if (m_mixxx) m_mixxx->setEffectBypass(m_deckNumber, slot, !checked);
+            emit effectEnabledChanged(slot, checked);
+        });
+        connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, slot, combo, toggle](int idx) {
+            const QString effectName = combo->itemData(idx).toString();
+            if (!m_mixxx || !m_mixxx->enableEffect(m_deckNumber, slot, effectName)) {
+                const QSignalBlocker blocker(combo);
+                combo->setCurrentIndex(m_mixxx ? std::max(0, combo->findData(m_mixxx->effectName(m_deckNumber, slot))) : 0);
+                return;
+            }
+            const bool hasFx = !effectName.isEmpty();
+            // The engine signal also synchronizes this state without causing
+            // another bypass request; this covers standalone rack widgets too.
+            const QSignalBlocker blocker(toggle);
+            toggle->setEnabled(hasFx);
+            toggle->setChecked(hasFx);
+            emit effectEnabledChanged(slot, hasFx);
+        });
         QStringList paramNames = {"Mix", "Depth", "Rate", "Feedback"};
         auto* paramRow = new QHBoxLayout();
         paramRow->setSpacing(4);
@@ -92,7 +120,9 @@ void EffectRackWidget::setupUi()
 
             QSlider* slider = new QSlider(Qt::Horizontal, group);
             slider->setRange(0, 100);
-            slider->setValue(50);
+            slider->setObjectName(QString("effect%1%2").arg(slot).arg(param));
+            slider->setValue(m_mixxx ? qRound(m_mixxx->effectParameter(m_deckNumber, slot, param) * 100.0f)
+                                     : (param == "Feedback" ? 40 : 50));
             slider->setToolTip(param);
             connect(slider, &QSlider::valueChanged, this, [this, slot, param](int value) {
                 float fval = value / 100.0f;

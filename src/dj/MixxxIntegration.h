@@ -83,6 +83,9 @@ public:
     bool enableEffect(int deck, int effectSlot, const QString& effectName);
     void setEffectBypass(int deck, int effectSlot, bool bypass);
     void setEffectParameter(int deck, int effectSlot, const QString& param, float value);
+    float effectParameter(int deck, int effectSlot, const QString& param) const;
+    QString effectName(int deck, int effectSlot) const;
+    bool isEffectEnabled(int deck, int effectSlot) const;
 
     // Recording (Mixxx master recording via FFmpeg)
     bool startRecording(const QString& filePath);
@@ -108,6 +111,8 @@ signals:
     void deckRateChanged(int deck, double rate);
     void deckVolumeChanged(int deck, float volume);
     void deckEqChanged(int deck, float high, float mid, float low);
+    void deckEffectChanged(int deck, int slot, const QString& name, bool enabled);
+    void deckEffectParameterChanged(int deck, int slot, const QString& parameter, float value);
     void crossfaderChanged(float value);
     void cueChanged(int deck, bool enabled);
     void masterVolumeChanged(float volume);
