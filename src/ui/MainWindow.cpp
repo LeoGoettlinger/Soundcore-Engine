@@ -73,7 +73,7 @@ MainWindow::MainWindow(QWidget* parent)
     connect(m_audioEngine, &AudioEngine::modeAboutToChange, this, [this](AudioEngine::Mode next) {
         // Stop the old transport before the audio callback switches modes.
         if (next == AudioEngine::Mode::DJ) {
-            if (m_recordWidget) m_recordWidget->stopTransport();
+            if (m_recordWidget) m_recordWidget->pausePlayback();
         } else if (m_djWidget) {
             m_djWidget->pauseAll();
             m_djWidget->stopMixRecording();
@@ -352,8 +352,9 @@ void MainWindow::onModeChanged(int index)
 {
     if (index != 0 && index != 1) return;
     m_audioEngine->setMode(index == 0 ? AudioEngine::Mode::DJ : AudioEngine::Mode::Recording);
-    // setMode is a no-op if already selected, but the controls must still be synced.
-    syncModeUi(index);
+    // A signal handler can request a different mode during the transition.
+    // Always reflect the engine's actual result, including no-op requests.
+    syncModeUi(m_audioEngine->getMode() == AudioEngine::Mode::DJ ? 0 : 1);
 }
 
 void MainWindow::syncModeUi(int index)

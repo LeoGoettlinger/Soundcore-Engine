@@ -526,6 +526,35 @@ void SoundcoreTests::testAudioModeTransitions()
     reader.join();
     QVERIFY(valid.load());
     QVERIFY(correctOrder);
+
+    // Reentrant requests do not interleave signal pairs, and the last request
+    // wins even when it names the mode current before the transition.
+    AudioEngine nested;
+    QStringList events;
+    connect(&nested, &AudioEngine::modeAboutToChange, &nested, [&](AudioEngine::Mode next) {
+        events << (next == AudioEngine::Mode::Recording ? "about recording" : "about dj");
+        if (next == AudioEngine::Mode::Recording) {
+            nested.setMode(AudioEngine::Mode::Recording);
+            nested.setMode(AudioEngine::Mode::DJ);
+        }
+    });
+    connect(&nested, &AudioEngine::modeChanged, &nested, [&](AudioEngine::Mode next) {
+        events << (next == AudioEngine::Mode::Recording ? "changed recording" : "changed dj");
+        QCOMPARE(nested.getMode(), next);
+    });
+    nested.setMode(AudioEngine::Mode::Recording);
+    QCOMPARE(events, (QStringList{"about recording", "changed recording", "about dj", "changed dj"}));
+    QCOMPARE(nested.getMode(), AudioEngine::Mode::DJ);
+
+    AudioEngine nestedChanged;
+    QStringList changedEvents;
+    connect(&nestedChanged, &AudioEngine::modeChanged, &nestedChanged, [&](AudioEngine::Mode next) {
+        changedEvents << (next == AudioEngine::Mode::Recording ? "recording" : "dj");
+        if (next == AudioEngine::Mode::Recording) nestedChanged.setMode(AudioEngine::Mode::DJ);
+    });
+    nestedChanged.setMode(AudioEngine::Mode::Recording);
+    QCOMPARE(changedEvents, (QStringList{"recording", "dj"}));
+    QCOMPARE(nestedChanged.getMode(), AudioEngine::Mode::DJ);
 }
 
 void SoundcoreTests::testAudioClientRouting()
@@ -1875,10 +1904,14 @@ void SoundcoreTests::testRecordingModeAndProjectUi()
     QVERIFY(rec->isRecording());
     const auto original = rec->getWaveformData(0, 0, 200);
     QVERIFY(!original.isEmpty());
-    // Programmatic mode changes have the same transport and UI semantics.
+    // Switching modes pauses capture without rewinding the recording playhead.
+    rec->setPosition(0.5);
+    const double positionBeforeSwitch = rec->position();
+    QVERIFY(positionBeforeSwitch > 0.0);
     AudioEngine::instance().setMode(AudioEngine::Mode::DJ);
     QCOMPARE(modeCombo->currentIndex(), 0);
     QVERIFY(!rec->isRecording());
+    QCOMPARE(rec->position(), positionBeforeSwitch);
     AudioEngine::instance().setMode(AudioEngine::Mode::Recording);
     QCOMPARE(modeCombo->currentIndex(), 1);
     // The shared toolbar must target the newly selected recording transport.
@@ -1891,6 +1924,16 @@ void SoundcoreTests::testRecordingModeAndProjectUi()
     QCOMPARE(rec->trackCount(), 1);
     QCOMPARE(rec->trackName(0), QString("Keep This Track"));
     QCOMPARE(rec->getWaveformData(0, 0, 200), original);
+    // A reentrant request must not leave the toolbar and engine on different modes.
+    auto reentrant = connect(&AudioEngine::instance(), &AudioEngine::modeChanged, &window,
+        [&](AudioEngine::Mode mode) {
+            if (mode == AudioEngine::Mode::DJ)
+                AudioEngine::instance().setMode(AudioEngine::Mode::Recording);
+        });
+    QVERIFY(QMetaObject::invokeMethod(&window, "onModeChanged", Q_ARG(int, 0)));
+    QCOMPARE(AudioEngine::instance().getMode(), AudioEngine::Mode::Recording);
+    QCOMPARE(modeCombo->currentIndex(), 1);
+    QObject::disconnect(reentrant);
     rec->setupMixcastRecording();
     QCOMPARE(rec->trackCount(), 1);
     QCOMPARE(rec->getWaveformData(0, 0, 200), original);

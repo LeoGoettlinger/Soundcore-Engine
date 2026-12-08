@@ -601,11 +601,26 @@ double AudioEngine::getRoundTripLatency() const
 
 void AudioEngine::setMode(Mode mode)
 {
-    if (getMode() == mode) return;
-    emit modeAboutToChange(mode);
-    m_mode.store(mode, std::memory_order_release);
-    emit modeChanged(mode);
-    qInfo() << "AudioEngine mode changed to" << (mode == Mode::DJ ? "DJ" : "Recording");
+    if (m_modeTransitionInProgress) {
+        // Even a request for the current mode matters here: the pending
+        // transition may already be on its way to a different mode.
+        m_pendingMode = mode;
+        m_hasPendingMode = true;
+        return;
+    }
+
+    m_modeTransitionInProgress = true;
+    do {
+        m_hasPendingMode = false;
+        if (getMode() != mode) {
+            emit modeAboutToChange(mode);
+            m_mode.store(mode, std::memory_order_release);
+            emit modeChanged(mode);
+            qInfo() << "AudioEngine mode changed to" << (mode == Mode::DJ ? "DJ" : "Recording");
+        }
+        if (m_hasPendingMode) mode = m_pendingMode;
+    } while (m_hasPendingMode);
+    m_modeTransitionInProgress = false;
 }
 
 bool AudioEngine::isRecording() const

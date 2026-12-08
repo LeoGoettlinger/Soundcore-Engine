@@ -86,6 +86,8 @@ public:
 
     // Mode switching
     // Mode changes must be made on the engine's owning/control thread.
+    // Requests made by a transition signal are applied after that transition;
+    // if several are made, the last request wins.
     void setMode(Mode mode);
     Mode getMode() const { return m_mode.load(std::memory_order_acquire); }
 
@@ -122,6 +124,9 @@ private:
     std::unique_ptr<Impl> pimpl;
 
     std::atomic<Mode> m_mode{Mode::DJ};
+    bool m_modeTransitionInProgress = false; // Control thread only.
+    bool m_hasPendingMode = false;
+    Mode m_pendingMode = Mode::DJ;
     Backend m_backend = Backend::PortAudio;
     PaStream* m_stream = nullptr;
     PaStreamParameters m_inputParams{};
