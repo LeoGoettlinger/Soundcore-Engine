@@ -355,6 +355,10 @@ void MainWindow::onModeChanged(int index)
         m_currentMode = AppMode::DJ;
         m_statusLabel->setText(tr("DJ Mode"));
     } else {
+        if (m_currentMode == AppMode::DJ && m_djWidget) {
+            m_djWidget->pauseAll();
+            m_djWidget->stopMixRecording();
+        }
         m_audioEngine->setMode(AudioEngine::Mode::Recording);
         m_currentMode = AppMode::Recording;
         m_statusLabel->setText(tr("Recording Mode"));

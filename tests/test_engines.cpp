@@ -96,6 +96,7 @@ private slots:
     void testAudioSettingsPreferences();
     void testAudioClientRouting();
     void testAudioStreamFallbackAndRestart();
+    void testTransportWhenAudioStreamStops();
     void testAudioEncodeDecodeRoundTrip();
     void testDecoderErrorsAndResampling();
     void testAudioEncoderFinalization();
@@ -378,6 +379,108 @@ void SoundcoreTests::testAudioStreamFallbackAndRestart()
     engine.shutdown();
     QVERIFY(engine.currentInputDeviceId().isEmpty());
     QVERIFY(engine.currentOutputDeviceId().isEmpty());
+    fakeStream = nullptr;
+}
+
+void SoundcoreTests::testTransportWhenAudioStreamStops()
+{
+    FakeAudioStream backend;
+    fakeStream = &backend;
+    AudioEngine engine;
+    engine.m_streamApi.open = &fakeOpen;
+    engine.m_streamApi.start = &fakeStart;
+    engine.m_streamApi.stop = &fakeStop;
+    engine.m_streamApi.close = &fakeClose;
+    engine.m_streamApi.terminate = &fakeTerminate;
+    engine.m_initialized = true;
+    PaStreamParameters input{};
+    input.device = 2; input.channelCount = 2; input.sampleFormat = paFloat32;
+    PaStreamParameters output{};
+    output.device = 3; output.channelCount = 2; output.sampleFormat = paFloat32;
+    QVERIFY(engine.applyInputDevice(input, "fake-in"));
+    QVERIFY(engine.applyOutputDevice(output, "fake-out"));
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString track = dir.filePath("track.wav");
+    const auto signal = makeSineStereo(48000, 0.1, 440, 0.4f);
+    QVERIFY(AudioEncoder::encodeBuffer(track, "WAV", signal, 48000, 2, 16));
+    AudacityIntegration rec;
+    MixxxIntegration dj;
+    QVERIFY(rec.initialize());
+    QVERIFY(dj.initialize());
+    QVERIFY(rec.importAudio(0, track));
+    QVERIFY(dj.loadTrack(1, track));
+    RecordModeWidget recUi(&rec);
+    DjModeWidget djUi(&dj);
+    recUi.setAudioEngine(&engine);
+    djUi.setAudioEngine(&engine);
+    QSignalSpy recStatus(&recUi, &RecordModeWidget::statusMessage);
+    QSignalSpy djStatus(&djUi, &DjModeWidget::statusMessage);
+    recUi.toggleRecord();
+    QVERIFY(!rec.isRecording());
+    QVERIFY(recStatus.last()[0].toString().contains("no active audio input"));
+    recUi.togglePlay();
+    QVERIFY(!rec.isPlaying());
+    djUi.playOrPauseActive();
+    QVERIFY(!dj.isPlaying(1));
+    auto* deck = djUi.findChild<DeckWidget*>("deckWidget1");
+    QVERIFY(deck);
+    auto* play = deck->findChild<QPushButton*>("deckPlay");
+    auto* mixButton = djUi.findChild<QPushButton*>("djRecordMix");
+    QVERIFY(play && mixButton);
+    play->click();
+    QVERIFY(!play->isChecked());
+    QVERIFY(!dj.isPlaying(1));
+    djUi.toggleRecordMix(); // Must not open a file dialog when output is absent.
+    QVERIFY(!mixButton->isChecked());
+    QVERIFY(!dj.isRecording());
+    QVERIFY(!djStatus.isEmpty());
+
+    QVERIFY(engine.startProcessing());
+    recUi.toggleRecord();
+    QVERIFY(rec.isRecording());
+    std::vector<float> out(512 * 2);
+    rec.processAudio(signal.data(), 2, out.data(), 2, 512, 48000);
+    const auto captured = rec.getWaveformData(0, 0, 512);
+    QVERIFY(!captured.isEmpty());
+    const double position = rec.position();
+    engine.stopProcessing();
+    QVERIFY(!rec.isRecording());
+    QVERIFY(!rec.isPlaying());
+    QCOMPARE(rec.getWaveformData(0, 0, 512), captured);
+    QCOMPARE(rec.position(), position);
+    QVERIFY(recStatus.last()[0].toString().contains("Recording paused"));
+
+    // Output-only fallback permits DJ playback but rejects recording input.
+    backend.failOpen = {true, false};
+    QVERIFY(engine.startProcessing());
+    QCOMPARE(engine.activeInputChannels(), 0);
+    recUi.toggleRecord();
+    QVERIFY(!rec.isRecording());
+    play->click();
+    QVERIFY(dj.isPlaying(1));
+    const QString mix = dir.filePath("mix.wav");
+    QVERIFY(dj.startRecording(mix));
+    dj.renderFrames(out.data(), 512, 2, 48000);
+    const double djPos = dj.position(1);
+    engine.stopProcessing();
+    QVERIFY(!dj.isPlaying(1));
+    QVERIFY(!dj.isRecording());
+    QCOMPARE(dj.position(1), djPos);
+    QVERIFY(AudioDecoder::decodeFile(mix, 48000, 2).valid);
+    QVERIFY(djStatus.last()[0].toString().contains("audio stream stopped"));
+
+    QVERIFY(engine.startProcessing());
+    recUi.toggleRecord();
+    QVERIFY(rec.isRecording());
+    QVERIFY(engine.setBufferSize(512)); // Restart interrupts capture before resuming audio.
+    QVERIFY(engine.isProcessing());
+    QVERIFY(!rec.isRecording());
+    QVERIFY(!rec.isPlaying());
+    engine.stopProcessing();
+    rec.shutdown();
+    dj.shutdown();
+    engine.shutdown();
     fakeStream = nullptr;
 }
 
@@ -1697,10 +1800,24 @@ void SoundcoreTests::testRecordingModeAndProjectUi()
     SettingsDialog settingsDialog(nullptr, &window);
     QVERIFY(QMetaObject::invokeMethod(&settingsDialog, "onApply"));
     auto* rec = window.findChild<AudacityIntegration*>();
+    auto* dj = window.findChild<MixxxIntegration*>();
     auto* widget = window.findChild<RecordModeWidget*>();
     QVERIFY(rec);
+    QVERIFY(dj);
     QVERIFY(widget);
+    // Switching modes must not leave DJ decks or mix recording silently active.
+    const QString djTrack = dir.filePath("dj-track.wav");
+    const QString djMix = dir.filePath("dj-mix.wav");
+    QVERIFY(AudioEncoder::encodeBuffer(djTrack, "WAV", makeSineStereo(48000, 0.1, 220), 48000, 2, 16));
+    QVERIFY(dj->loadTrack(1, djTrack));
+    dj->play(1);
+    QVERIFY(dj->startRecording(djMix));
+    std::vector<float> djBlock(256 * 2);
+    dj->renderFrames(djBlock.data(), 256, 2, AudioEngine::instance().sampleRate());
     QVERIFY(QMetaObject::invokeMethod(&window, "onModeChanged", Q_ARG(int, 1)));
+    QVERIFY(!dj->isPlaying(1));
+    QVERIFY(!dj->isRecording());
+    QVERIFY(AudioDecoder::decodeFile(djMix, 48000, 2).valid);
     QVERIFY(rec->createProject(48000, 2));
     rec->setTrackName(0, "Keep This Track");
     auto input = makeSineStereo(48000, 0.05, 330.0);

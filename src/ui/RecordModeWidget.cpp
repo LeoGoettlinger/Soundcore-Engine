@@ -123,8 +123,18 @@ RecordModeWidget::~RecordModeWidget() = default;
 
 void RecordModeWidget::setAudioEngine(class AudioEngine* engine)
 {
+    QObject::disconnect(m_streamStopConnection);
     m_audioEngine = engine;
     if (m_mainWaveform) m_mainWaveform->setAudioEngine(engine);
+    if (engine) {
+        m_streamStopConnection = connect(engine, &AudioEngine::processingStopped, this, [this]() {
+            if (!m_audacity || (!m_audacity->isRecording() && !m_audacity->isPlaying())) return;
+            const bool recording = m_audacity->isRecording();
+            m_audacity->pause(); // Preserve the playhead and captured samples.
+            emit statusMessage(recording ? tr("Recording paused because the audio stream stopped.")
+                                         : tr("Playback paused because the audio stream stopped."));
+        });
+    }
 }
 
 void RecordModeWidget::setupUi()
@@ -627,8 +637,13 @@ void RecordModeWidget::onRecordClicked()
     }
     if (m_audacity->isRecording()) {
         m_audacity->stopRecording();
-    } else if (!m_audacity->startRecording()) {
-        if (m_recordButton) m_recordButton->setChecked(false);
+    } else {
+        if (m_audioEngine && (!m_audioEngine->isProcessing() || m_audioEngine->activeInputChannels() <= 0)) {
+            if (m_recordButton) m_recordButton->setChecked(false);
+            emit statusMessage(tr("Cannot record: no active audio input stream."));
+            return;
+        }
+        if (!m_audacity->startRecording() && m_recordButton) m_recordButton->setChecked(false);
     }
 }
 
@@ -636,6 +651,8 @@ void RecordModeWidget::onPlayClicked()
 {
     if (!m_audacity) return;
     if (m_audacity->isPlaying()) m_audacity->pause();
+    else if (m_audioEngine && (!m_audioEngine->isProcessing() || m_audioEngine->activeOutputChannels() <= 0))
+        emit statusMessage(tr("Cannot play: no active audio output stream."));
     else m_audacity->play();
 }
 

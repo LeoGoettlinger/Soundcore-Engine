@@ -70,7 +70,19 @@ DjModeWidget::~DjModeWidget() = default;
 
 void DjModeWidget::setAudioEngine(class AudioEngine* engine)
 {
+    QObject::disconnect(m_streamStopConnection);
     m_audioEngine = engine;
+    if (engine) {
+        m_streamStopConnection = connect(engine, &AudioEngine::processingStopped, this, [this]() {
+            if (!m_mixxx) return;
+            bool active = m_mixxx->isRecording();
+            for (int deck = 1; deck <= 4; ++deck) active |= m_mixxx->isPlaying(deck);
+            if (!active) return;
+            pauseAll();
+            m_mixxx->stopRecording();
+            emit statusMessage(tr("DJ playback and mix recording stopped because the audio stream stopped."));
+        });
+    }
     if (m_mainWaveform) m_mainWaveform->setAudioEngine(engine);
     for (int i = 0; i < 4; ++i) {
         if (m_deckWidgets[i]) {
@@ -140,7 +152,10 @@ void DjModeWidget::setupDeckWidgets()
         });
         connect(m_deckWidgets[i], &DeckWidget::playRequested, this, [this, i](bool play) {
             setActiveDeck(i + 1);
-            if (m_mixxx) play ? m_mixxx->play(i + 1) : m_mixxx->pause(i + 1);
+            if (m_mixxx) {
+                if (!play) m_mixxx->pause(i + 1);
+                else if (audioOutputAvailable()) m_mixxx->play(i + 1);
+            }
             m_deckWidgets[i]->setPlaying(m_mixxx && m_mixxx->isPlaying(i + 1));
         });
         connect(m_deckWidgets[i], &DeckWidget::cueRequested, this, [this, i](bool cue) {
@@ -286,6 +301,7 @@ void DjModeWidget::setupTransportControls()
     // Record / Broadcast buttons
     auto* btnLayout = new QVBoxLayout();
     m_recordButton = new QPushButton(tr("● REC MIX"));
+    m_recordButton->setObjectName("djRecordMix");
     m_recordButton->setCheckable(true);
     m_recordButton->setStyleSheet("QPushButton { background: #2a2a2a; color: #fff; border: 1px solid #444; padding: 6px 14px; border-radius: 4px; }"
                                   "QPushButton:checked { background: #cc0000; color: #fff; }");
@@ -299,11 +315,18 @@ void DjModeWidget::setupTransportControls()
     layout->addLayout(btnLayout);
 }
 
+bool DjModeWidget::audioOutputAvailable()
+{
+    if (!m_audioEngine || (m_audioEngine->isProcessing() && m_audioEngine->activeOutputChannels() > 0)) return true;
+    emit statusMessage(tr("Cannot play or record a DJ mix: no active audio output stream."));
+    return false;
+}
+
 void DjModeWidget::playOrPauseActive()
 {
     if (!m_mixxx) return;
     if (m_mixxx->isPlaying(m_lastActiveDeck)) m_mixxx->pause(m_lastActiveDeck);
-    else m_mixxx->play(m_lastActiveDeck);
+    else if (audioOutputAvailable()) m_mixxx->play(m_lastActiveDeck);
 }
 
 void DjModeWidget::pauseAll()
@@ -316,6 +339,11 @@ void DjModeWidget::stopAll()
 {
     if (!m_mixxx) return;
     for (int d = 1; d <= 4; ++d) m_mixxx->stop(d);
+}
+
+void DjModeWidget::stopMixRecording()
+{
+    if (m_mixxx) m_mixxx->stopRecording();
 }
 
 void DjModeWidget::toggleRecordMix()
@@ -403,11 +431,15 @@ void DjModeWidget::onRecordButtonClicked()
         return;
 
     if (m_recordButton->isChecked()) {
+        if (!audioOutputAvailable()) {
+            m_recordButton->setChecked(false);
+            return;
+        }
         QString file = QFileDialog::getSaveFileName(this, tr("Save DJ Mix Recording"),
             QStandardPaths::writableLocation(QStandardPaths::MusicLocation) + "/dj_mix.wav",
             tr("WAV (*.wav);;FLAC (*.flac);;MP3 (*.mp3);;OGG (*.ogg)"));
         if (!file.isEmpty()) {
-            if (!m_mixxx->startRecording(file)) {
+            if (!audioOutputAvailable() || !m_mixxx->startRecording(file)) {
                 m_recordButton->blockSignals(true);
                 m_recordButton->setChecked(false);
                 m_recordButton->blockSignals(false);

@@ -30,6 +30,7 @@ public:
     void playOrPauseActive();
     void pauseAll();
     void stopAll();
+    void stopMixRecording();
     void toggleRecordMix();
     void loadTrackDialog(int deck = 1);
 
@@ -47,6 +48,7 @@ private slots:
     void onRecordButtonClicked();
 
 private:
+    bool audioOutputAvailable();
     void setActiveDeck(int deck, bool refresh = false);
     void setupUi();
     void setupDeckWidgets();
@@ -56,6 +58,7 @@ private:
 
     MixxxIntegration* m_mixxx = nullptr;
     class AudioEngine* m_audioEngine = nullptr;
+    QMetaObject::Connection m_streamStopConnection;
 
     QWidget* m_deckArea = nullptr;
     QWidget* m_mixerArea = nullptr;

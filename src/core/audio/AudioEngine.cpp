@@ -430,6 +430,7 @@ void AudioEngine::stopProcessing()
     }
     m_activeInputChannels.store(0);
     m_activeOutputChannels.store(0);
+    emit processingStopped();
 }
 
 bool AudioEngine::isProcessing() const

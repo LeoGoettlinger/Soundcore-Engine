@@ -94,6 +94,8 @@ signals:
     void bufferSizeChanged(int frames);
     void modeChanged(Mode mode);
     void xrunOccurred();
+    // Emitted on the control thread after a running stream has stopped.
+    void processingStopped();
     void errorOccurred(const QString& message);
 
 private:
