@@ -73,10 +73,14 @@ QWidget* SettingsDialog::createAudioTab()
 
     auto* form = new QFormLayout();
     m_inputDeviceCombo = new QComboBox(w);
+    m_inputDeviceCombo->setObjectName("audioInputDevice");
     m_outputDeviceCombo = new QComboBox(w);
+    m_outputDeviceCombo->setObjectName("audioOutputDevice");
     m_sampleRateCombo = new QComboBox(w);
+    m_sampleRateCombo->setObjectName("audioSampleRate");
     m_sampleRateCombo->addItems({"44100", "48000", "88200", "96000"});
     m_bufferSizeCombo = new QComboBox(w);
+    m_bufferSizeCombo->setObjectName("audioBufferSize");
     m_bufferSizeCombo->addItems({"64", "128", "256", "512", "1024", "2048"});
 
     form->addRow(tr("Input Device:"), m_inputDeviceCombo);
@@ -88,6 +92,23 @@ QWidget* SettingsDialog::createAudioTab()
     m_latencyInfoLabel = new QLabel(w);
     m_latencyInfoLabel->setStyleSheet("color: #aaa;");
     layout->addWidget(m_latencyInfoLabel);
+    m_audioStatusLabel = new QLabel(w);
+    m_audioStatusLabel->setObjectName("audioConfigurationStatus");
+    m_audioStatusLabel->setWordWrap(true);
+    layout->addWidget(m_audioStatusLabel);
+    m_retryAudioButton = new QPushButton(tr("Retry saved audio settings"), w);
+    m_retryAudioButton->setObjectName("retryAudioSettings");
+    connect(m_retryAudioButton, &QPushButton::clicked, this, [this]() {
+        auto& settings = SettingsManager::instance();
+        // Request each retry explicitly; normal Apply does not reopen the same
+        // unavailable device on every unrelated settings change.
+        settings.setSampleRate(settings.sampleRate());
+        settings.setBufferSize(settings.bufferSize());
+        settings.setOutputDeviceId(settings.outputDeviceId());
+        settings.setInputDeviceId(settings.inputDeviceId());
+        updateAudioStatus();
+    });
+    layout->addWidget(m_retryAudioButton, 0, Qt::AlignLeft);
 
     auto* testBtn = new QPushButton(tr("Test Audio Output (440 Hz Tone)"), w);
     connect(testBtn, &QPushButton::clicked, this, &SettingsDialog::onTestAudio);
@@ -240,24 +261,35 @@ void SettingsDialog::loadFromSettings()
     auto& engine = AudioEngine::instance();
     auto& sm = SettingsManager::instance();
 
-    m_inputDeviceCombo->clear();
-    for (const auto& dev : engine.getInputDevices()) {
-        m_inputDeviceCombo->addItem(QString("%1 (%2 ch)").arg(dev.name).arg(dev.maxInputChannels), dev.id);
-    }
-    int inIdx = m_inputDeviceCombo->findData(sm.inputDeviceId().isEmpty() ? engine.currentInputDeviceId() : sm.inputDeviceId());
-    if (inIdx >= 0) m_inputDeviceCombo->setCurrentIndex(inIdx);
-
-    m_outputDeviceCombo->clear();
-    for (const auto& dev : engine.getOutputDevices()) {
-        m_outputDeviceCombo->addItem(QString("%1 (%2 ch)").arg(dev.name).arg(dev.maxOutputChannels), dev.id);
-    }
-    int outIdx = m_outputDeviceCombo->findData(sm.outputDeviceId().isEmpty() ? engine.currentOutputDeviceId() : sm.outputDeviceId());
-    if (outIdx >= 0) m_outputDeviceCombo->setCurrentIndex(outIdx);
-
-    m_sampleRateCombo->setCurrentText(QString::number(static_cast<int>(sm.sampleRate())));
-    m_bufferSizeCombo->setCurrentText(QString::number(sm.bufferSize()));
-    m_latencyInfoLabel->setText(tr("Current Round-Trip Latency: %1 ms")
-                                    .arg(engine.getRoundTripLatency() * 1000.0, 0, 'f', 1));
+    auto loadDevices = [this](QComboBox* combo, const QVector<AudioDevice>& devices,
+                              const QString& saved, const QString& configured, bool input) {
+        combo->clear();
+        // A missing saved device must never be silently replaced on Apply.
+        if (saved.isEmpty() && !configured.isEmpty())
+            combo->addItem(tr("Current automatic device (%1)").arg(configured), QString());
+        else if (saved.isEmpty())
+            combo->addItem(tr("No preferred device"), QString());
+        for (const auto& dev : devices)
+            combo->addItem(QString("%1 (%2 ch)").arg(dev.name).arg(input ? dev.maxInputChannels : dev.maxOutputChannels), dev.id);
+        int index = combo->findData(saved);
+        if (index < 0) {
+            combo->addItem(tr("Unavailable saved device (%1)").arg(saved), saved);
+            index = combo->count() - 1;
+        }
+        combo->setCurrentIndex(index);
+        combo->setToolTip(configured.isEmpty() ? tr("No device configured.")
+                                                : tr("Configured device: %1").arg(configured));
+    };
+    loadDevices(m_inputDeviceCombo, engine.getInputDevices(), sm.inputDeviceId(), engine.currentInputDeviceId(), true);
+    loadDevices(m_outputDeviceCombo, engine.getOutputDevices(), sm.outputDeviceId(), engine.currentOutputDeviceId(), false);
+    auto selectNumber = [](QComboBox* combo, const QString& value) {
+        int index = combo->findText(value);
+        if (index < 0) { combo->addItem(value); index = combo->count() - 1; }
+        combo->setCurrentIndex(index);
+    };
+    selectNumber(m_sampleRateCombo, QString::number(sm.sampleRate(), 'g', 15));
+    selectNumber(m_bufferSizeCombo, QString::number(sm.bufferSize()));
+    updateAudioStatus();
 
     m_libraryPathsList->clear();
     m_libraryPathsList->addItems(sm.musicLibraryPaths());
@@ -274,6 +306,29 @@ void SettingsDialog::loadFromSettings()
     m_tidalCountryCode->setText(sm.value("streaming/tidal/countryCode", "US").toString());
 
     m_mixcastAutoConnect->setChecked(sm.mixcastAutoConnect());
+}
+
+void SettingsDialog::updateAudioStatus()
+{
+    auto& engine = AudioEngine::instance();
+    auto& settings = SettingsManager::instance();
+    QStringList warnings;
+    if (!engine.isProcessing()) warnings << tr("Audio stream is stopped; configured settings are not active.");
+    if (!settings.inputDeviceId().isEmpty() && settings.inputDeviceId() != engine.currentInputDeviceId())
+        warnings << tr("Saved input device differs from the configured device.");
+    if (!settings.outputDeviceId().isEmpty() && settings.outputDeviceId() != engine.currentOutputDeviceId())
+        warnings << tr("Saved output device differs from the configured device.");
+    if (engine.isProcessing() && !engine.currentInputDeviceId().isEmpty() && engine.activeInputChannels() == 0)
+        warnings << tr("Input is unavailable; the stream is output-only.");
+    if (settings.sampleRate() != engine.sampleRate() || settings.bufferSize() != engine.bufferSize())
+        warnings << tr("Saved sample rate or buffer size differs from the running configuration.");
+    const QString state = engine.isProcessing()
+        ? tr("Running: %1 Hz, %2 frames; input %3 channels, output %4 channels.")
+              .arg(engine.sampleRate()).arg(engine.bufferSize()).arg(engine.activeInputChannels()).arg(engine.activeOutputChannels())
+        : tr("Configured: %1 Hz, %2 frames.").arg(engine.sampleRate()).arg(engine.bufferSize());
+    m_audioStatusLabel->setText(warnings.isEmpty() ? state : state + "\n" + warnings.join("\n"));
+    m_latencyInfoLabel->setText(tr("Current Round-Trip Latency: %1 ms")
+                                    .arg(engine.getRoundTripLatency() * 1000.0, 0, 'f', 1));
 }
 
 void SettingsDialog::updateStreamingStatus()
@@ -322,12 +377,18 @@ void SettingsDialog::onRescanLibrary()
 void SettingsDialog::onApply()
 {
     auto& sm = SettingsManager::instance();
-    if (m_inputDeviceCombo->currentData().isValid())
-        sm.setInputDeviceId(m_inputDeviceCombo->currentData().toString());
-    if (m_outputDeviceCombo->currentData().isValid())
-        sm.setOutputDeviceId(m_outputDeviceCombo->currentData().toString());
-    sm.setSampleRate(m_sampleRateCombo->currentText().toDouble());
-    sm.setBufferSize(m_bufferSizeCombo->currentText().toInt());
+    const bool changedAudio = m_inputDeviceCombo->currentData().toString() != sm.inputDeviceId()
+        || m_outputDeviceCombo->currentData().toString() != sm.outputDeviceId()
+        || m_sampleRateCombo->currentText().toDouble() != sm.sampleRate()
+        || m_bufferSizeCombo->currentText().toInt() != sm.bufferSize();
+    const QString input = m_inputDeviceCombo->currentData().toString();
+    const QString output = m_outputDeviceCombo->currentData().toString();
+    const double rate = m_sampleRateCombo->currentText().toDouble();
+    const int buffer = m_bufferSizeCombo->currentText().toInt();
+    if (input != sm.inputDeviceId()) sm.setInputDeviceId(input);
+    if (output != sm.outputDeviceId()) sm.setOutputDeviceId(output);
+    if (rate != sm.sampleRate()) sm.setSampleRate(rate);
+    if (buffer != sm.bufferSize()) sm.setBufferSize(buffer);
 
     QStringList dirs;
     for (int i = 0; i < m_libraryPathsList->count(); ++i) {
@@ -357,8 +418,10 @@ void SettingsDialog::onApply()
     sm.setMixcastAutoConnect(m_mixcastAutoConnect->isChecked());
     sm.save();
 
-    m_latencyInfoLabel->setText(tr("Current Round-Trip Latency: %1 ms")
-                                    .arg(AudioEngine::instance().getRoundTripLatency() * 1000.0, 0, 'f', 1));
+    updateAudioStatus();
+    if (changedAudio)
+        m_audioStatusLabel->setText(m_audioStatusLabel->text() + "\n" +
+            tr("Audio preferences are saved. Failed changes and inactive input are reported above; check the application status for errors."));
 }
 
 void SettingsDialog::onAccept()

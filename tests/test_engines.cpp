@@ -93,6 +93,7 @@ class SoundcoreTests : public QObject
 
 private slots:
     void testSettingsSignalsReentrant();
+    void testAudioSettingsPreferences();
     void testAudioClientRouting();
     void testAudioStreamFallbackAndRestart();
     void testAudioEncodeDecodeRoundTrip();
@@ -190,6 +191,71 @@ void SoundcoreTests::testSettingsSignalsReentrant()
     QCOMPARE(midi, 2);
     QCOMPARE(mixcast, 2);
     QCOMPARE(streaming, 4);
+}
+
+void SoundcoreTests::testAudioSettingsPreferences()
+{
+    auto& sm = SettingsManager::instance();
+    auto& engine = AudioEngine::instance();
+    const QString oldInput = sm.inputDeviceId(), oldOutput = sm.outputDeviceId();
+    const double oldRate = sm.sampleRate();
+    const int oldBuffer = sm.bufferSize();
+    const QString oldTheme = sm.theme();
+    // Saved preferences from an unavailable device and an unsupported rate are
+    // intentionally different from the configured engine state.
+    sm.setInputDeviceId("missing-input-id");
+    sm.setOutputDeviceId("missing-output-id");
+    sm.setSampleRate(999.0);
+    sm.setBufferSize(333);
+    {
+        MainWindow window;
+        auto* status = window.findChild<QLabel*>("applicationStatus");
+        QVERIFY(status);
+        QVERIFY(status->text().contains("could not be applied"));
+        QCOMPARE(sm.inputDeviceId(), QString("missing-input-id"));
+        QCOMPARE(sm.outputDeviceId(), QString("missing-output-id"));
+        QCOMPARE(sm.sampleRate(), 999.0);
+        QVERIFY(engine.sampleRate() != 999.0);
+
+        SettingsDialog dialog(nullptr, &window);
+        auto* input = dialog.findChild<QComboBox*>("audioInputDevice");
+        auto* output = dialog.findChild<QComboBox*>("audioOutputDevice");
+        auto* rate = dialog.findChild<QComboBox*>("audioSampleRate");
+        auto* size = dialog.findChild<QComboBox*>("audioBufferSize");
+        auto* info = dialog.findChild<QLabel*>("audioConfigurationStatus");
+        auto* retry = dialog.findChild<QPushButton*>("retryAudioSettings");
+        QVERIFY(input && output && rate && size && info && retry);
+        QCOMPARE(input->currentData().toString(), sm.inputDeviceId());
+        QCOMPARE(output->currentData().toString(), sm.outputDeviceId());
+        QVERIFY(input->currentText().contains("Unavailable"));
+        QCOMPARE(rate->currentText(), QString("999"));
+        QCOMPARE(size->currentText(), QString("333"));
+        QVERIFY(info->text().contains("differs"));
+        QSignalSpy rates(&engine, &AudioEngine::sampleRateChanged);
+        QSignalSpy audioChanges(&sm, &SettingsManager::audioSettingsChanged);
+        QVERIFY(QMetaObject::invokeMethod(&dialog, "onApply"));
+        QCOMPARE(audioChanges.size(), 0); // Unrelated Apply never retries audio.
+        QCOMPARE(sm.inputDeviceId(), QString("missing-input-id"));
+        QCOMPARE(sm.outputDeviceId(), QString("missing-output-id"));
+        QCOMPARE(sm.sampleRate(), 999.0);
+        QCOMPARE(sm.bufferSize(), 333);
+        retry->click();
+        QCOMPARE(audioChanges.size(), 4);
+        QCOMPARE(rates.size(), 0);
+        QVERIFY(info->text().contains("differs"));
+
+        // An accepted new rate is reflected by the engine and in the dialog.
+        rate->setCurrentText("48000");
+        QVERIFY(QMetaObject::invokeMethod(&dialog, "onApply"));
+        QCOMPARE(sm.sampleRate(), 48000.0);
+        QCOMPARE(engine.sampleRate(), 48000.0);
+        QVERIFY(!info->text().contains("Saved sample rate or buffer size differs"));
+    }
+    sm.setInputDeviceId(oldInput);
+    sm.setOutputDeviceId(oldOutput);
+    sm.setSampleRate(oldRate);
+    sm.setBufferSize(oldBuffer);
+    sm.setTheme(oldTheme);
 }
 
 namespace {

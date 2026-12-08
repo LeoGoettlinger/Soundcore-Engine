@@ -87,15 +87,10 @@ MainWindow::MainWindow(QWidget* parent)
     connect(m_mixcastManager, &Mixcast4Manager::errorOccurred,
             this, &MainWindow::onErrorOccurred);
 
-    connect(&SettingsManager::instance(), &SettingsManager::audioSettingsChanged,
-            this, &MainWindow::onAudioSettingsChanged);
+    connect(&SettingsManager::instance(), &SettingsManager::settingsChanged,
+            this, &MainWindow::onAudioSettingChanged);
 
-    onAudioSettingsChanged();
     m_audioEngine->initialize();
-    // Initialize the recording template once, not on every mode switch.
-    m_audacityIntegration->createProject(static_cast<int>(m_audioEngine->sampleRate()), 2);
-    m_audacityIntegration->setupMixcastRecording();
-
     QTimer* statusTimer = new QTimer(this);
     connect(statusTimer, &QTimer::timeout, this, [this]() {
         if (m_audioEngine) {
@@ -112,6 +107,10 @@ MainWindow::MainWindow(QWidget* parent)
     } else {
         m_modeComboBox->setCurrentIndex(1);
     }
+    // Mode setup updates the status label; surface startup audio failures last.
+    applySavedAudioSettings();
+    m_audacityIntegration->createProject(static_cast<int>(m_audioEngine->sampleRate()), 2);
+    m_audacityIntegration->setupMixcastRecording();
 
     qInfo() << "MainWindow initialized";
 }
@@ -364,18 +363,35 @@ void MainWindow::onModeChanged(int index)
     m_stackedWidget->setCurrentIndex(index);
 }
 
-void MainWindow::onAudioSettingsChanged()
+void MainWindow::applySavedAudioSettings()
 {
-    SettingsManager& settings = SettingsManager::instance();
+    auto& settings = SettingsManager::instance();
+    // Apply each setting once; unavailable device IDs remain preferences so a
+    // temporary absence never silently replaces them with a different device.
+    onAudioSettingChanged("audio/sampleRate", settings.sampleRate());
+    onAudioSettingChanged("audio/bufferSize", settings.bufferSize());
+    onAudioSettingChanged("audio/outputDevice", settings.outputDeviceId());
+    onAudioSettingChanged("audio/inputDevice", settings.inputDeviceId());
+}
 
-    m_audioEngine->setSampleRate(settings.sampleRate());
-    m_audioEngine->setBufferSize(settings.bufferSize());
-    if (!settings.inputDeviceId().isEmpty()) {
-        m_audioEngine->setInputDevice(settings.inputDeviceId());
-    }
-    if (!settings.outputDeviceId().isEmpty()) {
-        m_audioEngine->setOutputDevice(settings.outputDeviceId());
-    }
+void MainWindow::onAudioSettingChanged(const QString& key, const QVariant& value)
+{
+    bool accepted = true;
+    if (key == "audio/sampleRate")
+        accepted = m_audioEngine->setSampleRate(value.toDouble());
+    else if (key == "audio/bufferSize")
+        accepted = m_audioEngine->setBufferSize(value.toInt());
+    else if (key == "audio/inputDevice") {
+        const QString id = value.toString();
+        if (id.isEmpty()) return;
+        accepted = m_audioEngine->setInputDevice(id);
+    } else if (key == "audio/outputDevice") {
+        const QString id = value.toString();
+        if (id.isEmpty()) return;
+        accepted = m_audioEngine->setOutputDevice(id);
+    } else return;
+    if (!accepted)
+        onErrorOccurred(tr("Audio setting '%1' could not be applied. The saved preference may differ from the active stream; check Audio Settings.").arg(key));
 }
 
 void MainWindow::onMixcastConnected()

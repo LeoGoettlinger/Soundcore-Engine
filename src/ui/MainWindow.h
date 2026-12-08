@@ -28,7 +28,8 @@ protected:
 
 private slots:
     void onModeChanged(int index);
-    void onAudioSettingsChanged();
+    void onAudioSettingChanged(const QString& key, const QVariant& value);
+    void applySavedAudioSettings();
     void onMixcastConnected();
     void onMixcastDisconnected();
     void onErrorOccurred(const QString& message);

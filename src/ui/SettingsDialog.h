@@ -37,6 +37,7 @@ private:
     QWidget* createStreamingTab();
     QWidget* createMixcastTab();
     void loadFromSettings();
+    void updateAudioStatus();
 
     MixxxIntegration* m_mixxx = nullptr;
     QTabWidget* m_tabs = nullptr;
@@ -47,6 +48,8 @@ private:
     QComboBox* m_sampleRateCombo = nullptr;
     QComboBox* m_bufferSizeCombo = nullptr;
     QLabel* m_latencyInfoLabel = nullptr;
+    QLabel* m_audioStatusLabel = nullptr;
+    QPushButton* m_retryAudioButton = nullptr;
 
     // Library & UI
     QListWidget* m_libraryPathsList = nullptr;
