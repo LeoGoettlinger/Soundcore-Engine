@@ -1806,6 +1806,7 @@ void SoundcoreTests::testRecordingModeAndProjectUi()
     QVERIFY(dj);
     QVERIFY(widget);
     // Switching modes must not leave DJ decks or mix recording silently active.
+    QVERIFY(QMetaObject::invokeMethod(&window, "onModeChanged", Q_ARG(int, 0)));
     const QString djTrack = dir.filePath("dj-track.wav");
     const QString djMix = dir.filePath("dj-mix.wav");
     QVERIFY(AudioEncoder::encodeBuffer(djTrack, "WAV", makeSineStereo(48000, 0.1, 220), 48000, 2, 16));
