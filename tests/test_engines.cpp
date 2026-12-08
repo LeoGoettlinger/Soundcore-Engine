@@ -94,6 +94,7 @@ class SoundcoreTests : public QObject
 private slots:
     void testSettingsSignalsReentrant();
     void testAudioSettingsPreferences();
+    void testAudioModeTransitions();
     void testAudioClientRouting();
     void testAudioStreamFallbackAndRestart();
     void testTransportWhenAudioStreamStops();
@@ -482,6 +483,49 @@ void SoundcoreTests::testTransportWhenAudioStreamStops()
     dj.shutdown();
     engine.shutdown();
     fakeStream = nullptr;
+}
+
+void SoundcoreTests::testAudioModeTransitions()
+{
+    AudioEngine engine;
+    int aboutCount = 0, changedCount = 0;
+    bool correctOrder = true;
+    connect(&engine, &AudioEngine::modeAboutToChange, &engine, [&](AudioEngine::Mode next) {
+        ++aboutCount;
+        correctOrder &= engine.getMode() != next;
+    });
+    connect(&engine, &AudioEngine::modeChanged, &engine, [&](AudioEngine::Mode next) {
+        ++changedCount;
+        correctOrder &= engine.getMode() == next && aboutCount == changedCount;
+    });
+    engine.setMode(AudioEngine::Mode::DJ);
+    QCOMPARE(aboutCount, 0);
+    engine.setMode(AudioEngine::Mode::Recording);
+    QCOMPARE(aboutCount, 1);
+    QCOMPARE(changedCount, 1);
+    engine.setMode(AudioEngine::Mode::Recording);
+    QCOMPARE(aboutCount, 1);
+    engine.setMode(AudioEngine::Mode::DJ);
+    QVERIFY(correctOrder);
+    QCOMPARE(aboutCount, 2);
+    QCOMPARE(changedCount, 2);
+
+    // The audio callback reads the mode while the control thread switches it.
+    std::atomic<bool> running{true};
+    std::atomic<bool> valid{true};
+    std::thread reader([&]() {
+        while (running.load(std::memory_order_relaxed)) {
+            const auto value = engine.getMode();
+            if (value != AudioEngine::Mode::DJ && value != AudioEngine::Mode::Recording)
+                valid.store(false, std::memory_order_relaxed);
+        }
+    });
+    for (int i = 0; i < 1000; ++i)
+        engine.setMode(i % 2 ? AudioEngine::Mode::DJ : AudioEngine::Mode::Recording);
+    running.store(false, std::memory_order_relaxed);
+    reader.join();
+    QVERIFY(valid.load());
+    QVERIFY(correctOrder);
 }
 
 void SoundcoreTests::testAudioClientRouting()
@@ -1815,7 +1859,10 @@ void SoundcoreTests::testRecordingModeAndProjectUi()
     QVERIFY(dj->startRecording(djMix));
     std::vector<float> djBlock(256 * 2);
     dj->renderFrames(djBlock.data(), 256, 2, AudioEngine::instance().sampleRate());
-    QVERIFY(QMetaObject::invokeMethod(&window, "onModeChanged", Q_ARG(int, 1)));
+    AudioEngine::instance().setMode(AudioEngine::Mode::Recording);
+    auto* modeCombo = window.findChild<QComboBox*>("applicationMode");
+    QVERIFY(modeCombo);
+    QCOMPARE(modeCombo->currentIndex(), 1);
     QVERIFY(!dj->isPlaying(1));
     QVERIFY(!dj->isRecording());
     QVERIFY(AudioDecoder::decodeFile(djMix, 48000, 2).valid);
@@ -1828,10 +1875,19 @@ void SoundcoreTests::testRecordingModeAndProjectUi()
     QVERIFY(rec->isRecording());
     const auto original = rec->getWaveformData(0, 0, 200);
     QVERIFY(!original.isEmpty());
-    // Switching away stops capture. Returning must not reset the project.
-    QVERIFY(QMetaObject::invokeMethod(&window, "onModeChanged", Q_ARG(int, 0)));
+    // Programmatic mode changes have the same transport and UI semantics.
+    AudioEngine::instance().setMode(AudioEngine::Mode::DJ);
+    QCOMPARE(modeCombo->currentIndex(), 0);
     QVERIFY(!rec->isRecording());
-    QVERIFY(QMetaObject::invokeMethod(&window, "onModeChanged", Q_ARG(int, 1)));
+    AudioEngine::instance().setMode(AudioEngine::Mode::Recording);
+    QCOMPARE(modeCombo->currentIndex(), 1);
+    // The shared toolbar must target the newly selected recording transport.
+    QVERIFY(rec->startRecording());
+    auto* pauseAction = window.findChild<QAction*>("toolbarPause");
+    QVERIFY(pauseAction);
+    pauseAction->trigger();
+    QVERIFY(!rec->isRecording());
+    QVERIFY(!rec->isPlaying());
     QCOMPARE(rec->trackCount(), 1);
     QCOMPARE(rec->trackName(0), QString("Keep This Track"));
     QCOMPARE(rec->getWaveformData(0, 0, 200), original);

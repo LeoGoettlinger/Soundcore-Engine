@@ -85,13 +85,16 @@ public:
     bool isRecording() const;
 
     // Mode switching
+    // Mode changes must be made on the engine's owning/control thread.
     void setMode(Mode mode);
-    Mode getMode() const { return m_mode; }
+    Mode getMode() const { return m_mode.load(std::memory_order_acquire); }
 
 signals:
     void deviceListChanged();
     void sampleRateChanged(double sampleRate);
     void bufferSizeChanged(int frames);
+    // Emitted on the control thread before callbacks switch to the new mode.
+    void modeAboutToChange(Mode nextMode);
     void modeChanged(Mode mode);
     void xrunOccurred();
     // Emitted on the control thread after a running stream has stopped.
@@ -118,7 +121,7 @@ private:
     struct Impl;
     std::unique_ptr<Impl> pimpl;
 
-    Mode m_mode = Mode::DJ;
+    std::atomic<Mode> m_mode{Mode::DJ};
     Backend m_backend = Backend::PortAudio;
     PaStream* m_stream = nullptr;
     PaStreamParameters m_inputParams{};

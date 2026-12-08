@@ -37,6 +37,7 @@ private slots:
     void openMixcastPanel();
 
 private:
+    void syncModeUi(int index);
     void setupUi();
     void setupMenuBar();
     void setupToolBar();

@@ -19,6 +19,7 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QStackedWidget>
 #include <QStatusBar>
 #include <QStyle>
@@ -69,16 +70,18 @@ MainWindow::MainWindow(QWidget* parent)
         if (m_statusLabel)
             m_statusLabel->setText(tr("Audio buffer overrun or underrun; audio may have been lost."));
     });
-    connect(m_audioEngine, &AudioEngine::modeChanged,
-            this, [this](AudioEngine::Mode mode) {
-                int index = (mode == AudioEngine::Mode::DJ) ? 0 : 1;
-                if (m_modeComboBox->currentIndex() != index) {
-                    m_modeComboBox->blockSignals(true);
-                    m_modeComboBox->setCurrentIndex(index);
-                    m_modeComboBox->blockSignals(false);
-                }
-                m_stackedWidget->setCurrentIndex(index);
-            });
+    connect(m_audioEngine, &AudioEngine::modeAboutToChange, this, [this](AudioEngine::Mode next) {
+        // Stop the old transport before the audio callback switches modes.
+        if (next == AudioEngine::Mode::DJ) {
+            if (m_recordWidget) m_recordWidget->stopTransport();
+        } else if (m_djWidget) {
+            m_djWidget->pauseAll();
+            m_djWidget->stopMixRecording();
+        }
+    });
+    connect(m_audioEngine, &AudioEngine::modeChanged, this, [this](AudioEngine::Mode mode) {
+        syncModeUi(mode == AudioEngine::Mode::DJ ? 0 : 1);
+    });
 
     connect(m_mixcastManager, &Mixcast4Manager::deviceConnected,
             this, &MainWindow::onMixcastConnected);
@@ -102,11 +105,8 @@ MainWindow::MainWindow(QWidget* parent)
     statusTimer->start(1000);
 
     SettingsManager& settings = SettingsManager::instance();
-    if (settings.startInDjMode()) {
-        m_modeComboBox->setCurrentIndex(0);
-    } else {
-        m_modeComboBox->setCurrentIndex(1);
-    }
+    // Explicitly apply startup mode even if the combo already shows that item.
+    onModeChanged(settings.startInDjMode() ? 0 : 1);
     // Mode setup updates the status label; surface startup audio failures last.
     applySavedAudioSettings();
     m_audacityIntegration->createProject(static_cast<int>(m_audioEngine->sampleRate()), 2);
@@ -230,6 +230,7 @@ void MainWindow::setupToolBar()
     toolBar->setIconSize(QSize(22, 22));
 
     m_modeComboBox = new QComboBox();
+    m_modeComboBox->setObjectName("applicationMode");
     m_modeComboBox->addItem(tr("DJ Mode"));
     m_modeComboBox->addItem(tr("Recording Mode"));
     m_modeComboBox->setMinimumWidth(160);
@@ -243,10 +244,11 @@ void MainWindow::setupToolBar()
         if (m_currentMode == AppMode::DJ && m_djWidget) m_djWidget->playOrPauseActive();
         else if (m_recordWidget) m_recordWidget->togglePlay();
     });
-    toolBar->addAction(style()->standardIcon(QStyle::SP_MediaPause), tr("Pause"), this, [this]() {
+    auto* pauseAction = toolBar->addAction(style()->standardIcon(QStyle::SP_MediaPause), tr("Pause"), this, [this]() {
         if (m_currentMode == AppMode::DJ && m_djWidget) m_djWidget->pauseAll();
         else if (m_recordWidget) m_recordWidget->pausePlayback();
     });
+    pauseAction->setObjectName("toolbarPause");
     toolBar->addAction(style()->standardIcon(QStyle::SP_MediaStop), tr("Stop"), this, [this]() {
         if (m_currentMode == AppMode::DJ && m_djWidget) m_djWidget->stopAll();
         else if (m_recordWidget) m_recordWidget->stopTransport();
@@ -348,23 +350,19 @@ void MainWindow::closeEvent(QCloseEvent* event)
 
 void MainWindow::onModeChanged(int index)
 {
-    if (index == 0) {
-        if (m_currentMode == AppMode::Recording && m_recordWidget)
-            m_recordWidget->stopTransport();
-        m_audioEngine->setMode(AudioEngine::Mode::DJ);
-        m_currentMode = AppMode::DJ;
-        m_statusLabel->setText(tr("DJ Mode"));
-    } else {
-        if (m_currentMode == AppMode::DJ && m_djWidget) {
-            m_djWidget->pauseAll();
-            m_djWidget->stopMixRecording();
-        }
-        m_audioEngine->setMode(AudioEngine::Mode::Recording);
-        m_currentMode = AppMode::Recording;
-        m_statusLabel->setText(tr("Recording Mode"));
-    }
+    if (index != 0 && index != 1) return;
+    m_audioEngine->setMode(index == 0 ? AudioEngine::Mode::DJ : AudioEngine::Mode::Recording);
+    // setMode is a no-op if already selected, but the controls must still be synced.
+    syncModeUi(index);
+}
 
+void MainWindow::syncModeUi(int index)
+{
+    m_currentMode = index == 0 ? AppMode::DJ : AppMode::Recording;
+    const QSignalBlocker blocker(m_modeComboBox);
+    m_modeComboBox->setCurrentIndex(index);
     m_stackedWidget->setCurrentIndex(index);
+    m_statusLabel->setText(index == 0 ? tr("DJ Mode") : tr("Recording Mode"));
 }
 
 void MainWindow::applySavedAudioSettings()

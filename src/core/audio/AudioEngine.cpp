@@ -601,15 +601,14 @@ double AudioEngine::getRoundTripLatency() const
 
 void AudioEngine::setMode(Mode mode)
 {
-    if (m_mode == mode)
-        return;
-
-    m_mode = mode;
+    if (getMode() == mode) return;
+    emit modeAboutToChange(mode);
+    m_mode.store(mode, std::memory_order_release);
     emit modeChanged(mode);
     qInfo() << "AudioEngine mode changed to" << (mode == Mode::DJ ? "DJ" : "Recording");
 }
 
 bool AudioEngine::isRecording() const
 {
-    return pimpl->running.load() && m_mode == Mode::Recording;
+    return pimpl->running.load() && getMode() == Mode::Recording;
 }
