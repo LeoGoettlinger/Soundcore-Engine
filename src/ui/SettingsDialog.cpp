@@ -106,6 +106,10 @@ QWidget* SettingsDialog::createAudioTab()
         settings.setBufferSize(settings.bufferSize());
         settings.setOutputDeviceId(settings.outputDeviceId());
         settings.setInputDeviceId(settings.inputDeviceId());
+        auto& engine = AudioEngine::instance();
+        if (!engine.isProcessing() &&
+            (!engine.currentInputDeviceId().isEmpty() || !engine.currentOutputDeviceId().isEmpty()))
+            engine.startProcessing();
         updateAudioStatus();
     });
     layout->addWidget(m_retryAudioButton, 0, Qt::AlignLeft);

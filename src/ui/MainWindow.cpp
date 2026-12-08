@@ -372,6 +372,10 @@ void MainWindow::applySavedAudioSettings()
     onAudioSettingChanged("audio/bufferSize", settings.bufferSize());
     onAudioSettingChanged("audio/outputDevice", settings.outputDeviceId());
     onAudioSettingChanged("audio/inputDevice", settings.inputDeviceId());
+    // Initialization may have failed before the saved rate or device was applied.
+    if (!m_audioEngine->isProcessing() &&
+        (!m_audioEngine->currentInputDeviceId().isEmpty() || !m_audioEngine->currentOutputDeviceId().isEmpty()))
+        m_audioEngine->startProcessing();
 }
 
 void MainWindow::onAudioSettingChanged(const QString& key, const QVariant& value)

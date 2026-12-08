@@ -145,7 +145,7 @@ Configurable sections in **Settings**:
 - Clip splitting and joining are not implemented. Existing cut/paste and effects modify track samples and are undoable, not non-destructive clip edits.
 - Native Audacity project files cannot be opened or saved. Older Soundcore files that used the `.aup3` extension are supported only when they match Soundcore's own schema.
 - Project and device sample rates must match during recording/playback; mismatches stop transport with an error. Export resampling is supported. If duplex opening fails, the engine may run output-only and reports that input is unavailable; the configured input is retained for a later retry.
-- Audio settings are saved preferences, not a guarantee that the stream accepted them. The Audio Settings tab shows the running configuration and warns when a device or setting could not be applied; missing saved devices are retained rather than silently replaced.
+- Audio settings are saved preferences, not a guarantee that the stream accepted them. The Audio Settings tab shows the running configuration and warns when a device or setting could not be applied; missing saved devices are retained rather than silently replaced. Device enumeration occurs at engine initialization; a newly connected device may require an application restart before it appears.
 - Mixcast HID commands and the channel labels below require verification on real hardware. They are default logical input assignments, not a guarantee of the audio device's physical channel order. DJ decks play loaded audio; they are not mapped to these live inputs.
 
 | Track | Default input label |
