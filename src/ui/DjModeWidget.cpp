@@ -75,12 +75,20 @@ void DjModeWidget::setAudioEngine(class AudioEngine* engine)
     if (engine) {
         m_streamStopConnection = connect(engine, &AudioEngine::processingStopped, this, [this]() {
             if (!m_mixxx) return;
-            bool active = m_mixxx->isRecording();
-            for (int deck = 1; deck <= 4; ++deck) active |= m_mixxx->isPlaying(deck);
-            if (!active) return;
+            const bool recording = m_mixxx->isRecording();
+            bool playing = false;
+            for (int deck = 1; deck <= 4; ++deck) playing |= m_mixxx->isPlaying(deck);
+            if (!playing && !recording) return;
+            // Announce the interruption first so an encoder finalization error
+            // raised by stopRecording remains visible rather than being replaced.
+            if (playing && recording)
+                emit statusMessage(tr("DJ playback paused and mix recording stopped because the audio stream stopped."));
+            else if (recording)
+                emit statusMessage(tr("DJ mix recording stopped because the audio stream stopped."));
+            else
+                emit statusMessage(tr("DJ playback paused because the audio stream stopped."));
             pauseAll();
             m_mixxx->stopRecording();
-            emit statusMessage(tr("DJ playback and mix recording stopped because the audio stream stopped."));
         });
     }
     if (m_mainWaveform) m_mainWaveform->setAudioEngine(engine);

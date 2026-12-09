@@ -73,8 +73,22 @@ MainWindow::MainWindow(QWidget* parent)
     connect(m_audioEngine, &AudioEngine::modeAboutToChange, this, [this](AudioEngine::Mode next) {
         // Stop the old transport before the audio callback switches modes.
         if (next == AudioEngine::Mode::DJ) {
+            if (m_audacityIntegration && m_audacityIntegration->isRecording())
+                m_statusLabel->setText(tr("Recording paused because the mode changed."));
+            else if (m_audacityIntegration && m_audacityIntegration->isPlaying())
+                m_statusLabel->setText(tr("Playback paused because the mode changed."));
             if (m_recordWidget) m_recordWidget->pausePlayback();
-        } else if (m_djWidget) {
+        } else if (m_djWidget && m_mixxxIntegration) {
+            const bool recording = m_mixxxIntegration->isRecording();
+            bool playing = false;
+            for (int deck = 1; deck <= 4; ++deck) playing |= m_mixxxIntegration->isPlaying(deck);
+            // Report before stopping: finalization failures must remain visible.
+            if (playing && recording)
+                m_statusLabel->setText(tr("DJ playback paused and mix recording stopped because the mode changed."));
+            else if (recording)
+                m_statusLabel->setText(tr("DJ mix recording stopped because the mode changed."));
+            else if (playing)
+                m_statusLabel->setText(tr("DJ playback paused because the mode changed."));
             m_djWidget->pauseAll();
             m_djWidget->stopMixRecording();
         }
@@ -363,7 +377,8 @@ void MainWindow::syncModeUi(int index)
     const QSignalBlocker blocker(m_modeComboBox);
     m_modeComboBox->setCurrentIndex(index);
     m_stackedWidget->setCurrentIndex(index);
-    m_statusLabel->setText(index == 0 ? tr("DJ Mode") : tr("Recording Mode"));
+    // The combo box already shows the mode; do not erase interruption or
+    // encoder error messages while synchronizing the controls.
 }
 
 void MainWindow::applySavedAudioSettings()

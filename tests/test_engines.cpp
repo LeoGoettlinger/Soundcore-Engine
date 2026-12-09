@@ -469,7 +469,26 @@ void SoundcoreTests::testTransportWhenAudioStreamStops()
     QVERIFY(!dj.isRecording());
     QCOMPARE(dj.position(1), djPos);
     QVERIFY(AudioDecoder::decodeFile(mix, 48000, 2).valid);
+    QVERIFY(djStatus.last()[0].toString().contains("DJ playback paused and mix recording stopped"));
     QVERIFY(djStatus.last()[0].toString().contains("audio stream stopped"));
+
+    // Playback-only interruptions should not claim that a mix was recorded.
+    QVERIFY(engine.startProcessing());
+    dj.play(1);
+    engine.stopProcessing();
+    QVERIFY(djStatus.last()[0].toString().contains("DJ playback paused"));
+    QVERIFY(!djStatus.last()[0].toString().contains("mix recording"));
+
+    // A failure emitted while the mix is being stopped must win over the
+    // generic interruption notice, as real encoder close failures do.
+    QVERIFY(engine.startProcessing());
+    QVERIFY(dj.startRecording(dir.filePath("error-simulation.wav")));
+    auto failOnStop = connect(&dj, &MixxxIntegration::recordingStopped, &dj, [&]() {
+        emit dj.errorOccurred("simulated mix finalization failure");
+    });
+    engine.stopProcessing();
+    QVERIFY(djStatus.last()[0].toString().contains("simulated mix finalization failure"));
+    QObject::disconnect(failOnStop);
 
     QVERIFY(engine.startProcessing());
     recUi.toggleRecord();
@@ -1894,7 +1913,20 @@ void SoundcoreTests::testRecordingModeAndProjectUi()
     QCOMPARE(modeCombo->currentIndex(), 1);
     QVERIFY(!dj->isPlaying(1));
     QVERIFY(!dj->isRecording());
+    QVERIFY(status->text().contains("DJ playback paused and mix recording stopped"));
+    QVERIFY(status->text().contains("mode changed"));
     QVERIFY(AudioDecoder::decodeFile(djMix, 48000, 2).valid);
+    // Even a same-mode UI refresh must not erase a finalization error.
+    AudioEngine::instance().setMode(AudioEngine::Mode::DJ);
+    QVERIFY(dj->startRecording(dir.filePath("mode-error.wav")));
+    auto failOnStop = connect(dj, &MixxxIntegration::recordingStopped, dj, [&]() {
+        emit dj->errorOccurred("simulated mix finalization failure");
+    });
+    QVERIFY(QMetaObject::invokeMethod(&window, "onModeChanged", Q_ARG(int, 1)));
+    QVERIFY(status->text().contains("simulated mix finalization failure"));
+    QObject::disconnect(failOnStop);
+    QVERIFY(QMetaObject::invokeMethod(&window, "onModeChanged", Q_ARG(int, 1)));
+    QVERIFY(status->text().contains("simulated mix finalization failure"));
     QVERIFY(rec->createProject(48000, 2));
     rec->setTrackName(0, "Keep This Track");
     auto input = makeSineStereo(48000, 0.05, 330.0);
@@ -1911,6 +1943,7 @@ void SoundcoreTests::testRecordingModeAndProjectUi()
     AudioEngine::instance().setMode(AudioEngine::Mode::DJ);
     QCOMPARE(modeCombo->currentIndex(), 0);
     QVERIFY(!rec->isRecording());
+    QVERIFY(status->text().contains("Recording paused because the mode changed"));
     QCOMPARE(rec->position(), positionBeforeSwitch);
     AudioEngine::instance().setMode(AudioEngine::Mode::Recording);
     QCOMPARE(modeCombo->currentIndex(), 1);
