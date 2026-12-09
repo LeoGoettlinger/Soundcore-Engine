@@ -7,6 +7,7 @@
 #include <QSqlError>
 #include <QTableView>
 #include <QMessageBox>
+#include <QFileDialog>
 #include <QAbstractButton>
 #include <QMouseEvent>
 #include <cmath>
@@ -117,6 +118,7 @@ private slots:
     void testRecordingEditingAndHistory();
     void testRecordingModeAndProjectUi();
     void testDjRecordingCloseGuard();
+    void testRecordingCloseCancellation();
     void testStreamingPkceAndParsing();
     void testOAuthCallbackValidation();
     void testLogoutIgnoresLateTokenRefresh();
@@ -2149,6 +2151,116 @@ void SoundcoreTests::testDjRecordingCloseGuard()
         QVERIFY(status->text().contains("DJ mix recording failed"));
     }
 #endif
+}
+
+void SoundcoreTests::testRecordingCloseCancellation()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    MainWindow window;
+    auto* rec = window.findChild<AudacityIntegration*>();
+    auto* dj = window.findChild<MixxxIntegration*>();
+    auto* widget = window.findChild<RecordModeWidget*>();
+    QVERIFY(rec && dj && widget);
+    QVERIFY(rec->createProject(48000, 2));
+    QVERIFY(rec->startRecording());
+    auto input = makeSineStereo(48000, 0.05, 330);
+    std::vector<float> output(input.size());
+    rec->processAudio(input.data(), 2, output.data(), 2, static_cast<int>(input.size() / 2), 48000);
+    const auto captured = rec->getWaveformData(0, 0, 200);
+    QVERIFY(!captured.isEmpty());
+
+    // Dismissing the initial confirmation must not imply consent to stop.
+    bool sawInitial = false;
+    QTimer::singleShot(0, &window, [&]() {
+        auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+        if (box && box->text().startsWith("Recording is currently")) {
+            sawInitial = true;
+            box->reject();
+        }
+    });
+    QCloseEvent dismissed;
+    QApplication::sendEvent(&window, &dismissed);
+    QVERIFY(sawInitial);
+    QVERIFY(!dismissed.isAccepted());
+    QVERIFY(rec->isRecording());
+
+    // Even after agreeing to stop capture, declining the DJ prompt leaves it
+    // running. This also tests the unusual case where both engines are active.
+    QVERIFY(dj->startRecording(dir.filePath("both.wav")));
+    int recPrompts = 0, djPrompts = 0, projectPrompts = 0;
+    bool declineDj = true;
+    bool discard = false;
+    QTimer answer;
+    answer.setInterval(1);
+    connect(&answer, &QTimer::timeout, &window, [&]() {
+        auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+        if (!box) return;
+        if (box->text().startsWith("Recording is currently")) {
+            ++recPrompts;
+            box->button(QMessageBox::Yes)->click();
+        } else if (box->text().startsWith("DJ mix recording")) {
+            ++djPrompts;
+            box->button(declineDj ? QMessageBox::No : QMessageBox::Yes)->click();
+        } else if (box->button(QMessageBox::Discard) && box->button(QMessageBox::Cancel)) {
+            ++projectPrompts;
+            box->button(discard ? QMessageBox::Discard : QMessageBox::Cancel)->click();
+        }
+    });
+    answer.start();
+    QCloseEvent declinedDj;
+    QApplication::sendEvent(&window, &declinedDj);
+    QVERIFY(!declinedDj.isAccepted());
+    QCOMPARE(recPrompts, 1);
+    QCOMPARE(djPrompts, 1);
+    QVERIFY(rec->isRecording());
+    QVERIFY(dj->isRecording());
+
+    declineDj = false;
+    QCloseEvent cancelledProject;
+    QApplication::sendEvent(&window, &cancelledProject);
+    QVERIFY(!cancelledProject.isAccepted());
+    QCOMPARE(projectPrompts, 1);
+    QVERIFY(rec->isRecording());
+    QVERIFY(dj->isRecording());
+    answer.stop();
+    QVERIFY(dj->stopRecording());
+
+    // An unnamed project can cancel Save As without losing active capture.
+    const bool nativeDisabled = QApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs, true);
+    bool sawSave = false, sawFileDialog = false;
+    QTimer saveAnswer;
+    saveAnswer.setInterval(1);
+    connect(&saveAnswer, &QTimer::timeout, &window, [&]() {
+        QWidget* modal = QApplication::activeModalWidget();
+        if (auto* file = qobject_cast<QFileDialog*>(modal)) {
+            sawFileDialog = true;
+            file->reject();
+        } else if (auto* box = qobject_cast<QMessageBox*>(modal)) {
+            if (box->button(QMessageBox::Save)) {
+                sawSave = true;
+                box->button(QMessageBox::Save)->click();
+            }
+        }
+    });
+    saveAnswer.start();
+    const bool confirmed = widget->confirmProjectChange();
+    saveAnswer.stop();
+    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs, nativeDisabled);
+    QVERIFY(sawSave);
+    QVERIFY(sawFileDialog);
+    QVERIFY(!confirmed);
+    QVERIFY(rec->isRecording());
+    QCOMPARE(rec->getWaveformData(0, 0, 200), captured);
+
+    discard = true;
+    answer.start();
+    QCloseEvent accepted;
+    QApplication::sendEvent(&window, &accepted);
+    answer.stop();
+    QVERIFY(accepted.isAccepted());
+    QVERIFY(!rec->isRecording());
 }
 
 void SoundcoreTests::testRecordingExportSampleRate()

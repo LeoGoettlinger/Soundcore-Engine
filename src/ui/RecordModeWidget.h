@@ -58,6 +58,7 @@ private slots:
     void refreshSelectedTrackWaveform();
 
 private:
+    bool saveProjectDialogImpl(bool saveAs, bool stopCaptureBeforeSave);
     void setupUi();
     void setupTimeline();
     void setupTrackHeaders();

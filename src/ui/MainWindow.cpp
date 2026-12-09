@@ -346,12 +346,11 @@ void MainWindow::closeEvent(QCloseEvent* event)
     if (m_audacityIntegration && m_audacityIntegration->isRecording()) {
         QMessageBox::StandardButton reply = QMessageBox::question(this, tr("Confirm Exit"),
             tr("Recording is currently in progress. Stop and exit?"),
-            QMessageBox::Yes | QMessageBox::No);
-        if (reply == QMessageBox::No) {
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (reply != QMessageBox::Yes) {
             event->ignore();
             return;
         }
-        m_audacityIntegration->stopRecording();
     }
 
     if (m_mixxxIntegration && m_mixxxIntegration->isRecording()) {
@@ -377,6 +376,10 @@ void MainWindow::closeEvent(QCloseEvent* event)
         event->ignore();
         return;
     }
+    // Discard can be chosen while capture is still running. Do not stop it
+    // until all exit confirmations and DJ finalization have succeeded.
+    if (m_audacityIntegration && m_audacityIntegration->isRecording())
+        m_audacityIntegration->stopRecording();
     saveSettings();
     event->accept();
 }

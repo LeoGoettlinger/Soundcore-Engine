@@ -555,6 +555,11 @@ void RecordModeWidget::openProjectDialog()
 
 bool RecordModeWidget::saveProjectDialog(bool saveAs)
 {
+    return saveProjectDialogImpl(saveAs, false);
+}
+
+bool RecordModeWidget::saveProjectDialogImpl(bool saveAs, bool stopCaptureBeforeSave)
+{
     if (!m_audacity) return false;
     QString path = m_audacity->currentProjectPath();
     if (saveAs || path.isEmpty()) {
@@ -563,6 +568,9 @@ bool RecordModeWidget::saveProjectDialog(bool saveAs)
             tr("Soundcore Project (*.sceproj)"));
         if (path.isEmpty()) return false;
     }
+    // Choosing a destination can be cancelled; leave capture running until a
+    // path is known, then freeze it before taking the project snapshot.
+    if (stopCaptureBeforeSave && m_audacity->isRecording()) m_audacity->stopRecording();
     if (!m_audacity->saveProject(path)) return false;
     emit statusMessage(tr("Saved project: %1").arg(path));
     return true;
@@ -578,10 +586,8 @@ bool RecordModeWidget::confirmProjectChange()
     if (choice == QMessageBox::Discard) return true;
     if (choice != QMessageBox::Save) return false;
 
-    // Freeze capture before taking the final snapshot. Otherwise another audio
-    // callback can modify the project while the database is being written.
-    if (m_audacity->isRecording()) m_audacity->stopRecording();
-    if (!saveProjectDialog(false)) return false;
+    // A destination is chosen before capture is frozen for the final snapshot.
+    if (!saveProjectDialogImpl(false, true)) return false;
     if (m_audacity->isProjectModified()) {
         emit statusMessage(tr("Project changed while saving; save it again before continuing."));
         return false;
