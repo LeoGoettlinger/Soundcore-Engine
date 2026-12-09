@@ -119,6 +119,7 @@ private slots:
     void testRecordingInputSafety();
     void testRecordingTransportTransitions();
     void testRecordingEditingAndHistory();
+    void testRecordingEffectValidation();
     void testRecordingModeAndProjectUi();
     void testDjRecordingCloseGuard();
     void testRecordingCloseCancellation();
@@ -1879,6 +1880,89 @@ void SoundcoreTests::testRecordingEditingAndHistory()
     rec.stopRecording();
     QVERIFY(rec.undo());
     QVERIFY(rec.getWaveformData(0, 0, 100).isEmpty());
+    rec.shutdown();
+}
+
+void SoundcoreTests::testRecordingEffectValidation()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString wav = dir.filePath("source.wav");
+    QVERIFY(AudioEncoder::encodeBuffer(wav, "WAV", makeSineStereo(48000, 0.1, 330), 48000, 2, 16));
+    AudacityIntegration rec;
+    QVERIFY(rec.initialize());
+    QVERIFY(rec.importAudio(0, wav));
+    QVERIFY(rec.applyEffect(0, "Amplify", {{"gain", 0.5}}));
+    QVERIFY(rec.undo());
+    QVERIFY(rec.canRedo());
+    const QString project = dir.filePath("safe.sceproj");
+    QVERIFY(rec.saveProject(project));
+    const auto original = rec.getWaveformData(0, 0, 10000);
+    const bool canUndo = rec.canUndo();
+    QVERIFY(!rec.isProjectModified());
+    QSignalSpy errors(&rec, &AudacityIntegration::errorOccurred);
+    connect(&rec, &AudacityIntegration::errorOccurred, &rec, [&](const QString&) {
+        // Direct listeners must be able to inspect the project on any failure.
+        (void)rec.trackCount();
+    });
+    struct Invalid { QString effect; QMap<QString, QVariant> params; };
+    const std::vector<Invalid> cases = {
+        {"Normalize", {{"target", std::numeric_limits<double>::quiet_NaN()}}},
+        {"Amplify", {{"gain", std::numeric_limits<double>::infinity()}}},
+        {"Amplify", {{"gain", "not a number"}}},
+        {"Low Pass Filter", {{"frequency", -1.0}}},
+        {"High Pass Filter", {{"frequency", std::numeric_limits<double>::max()}}},
+        {"Delay", {{"delaySec", -0.1}}},
+        {"Delay", {{"delaySec", std::numeric_limits<double>::max()}}},
+        {"Delay", {{"feedback", 1.0}}},
+        {"Reverb", {{"mix", 1.1}}},
+        {"Compressor", {{"threshold", -0.1}}},
+        {"Compressor", {{"ratio", 0.0}}},
+        {"Distortion", {{"drive", std::numeric_limits<double>::quiet_NaN()}}},
+        {"Bitcrusher", {{"bits", 1000.0}}},
+        {"Noise Reduction", {{"threshold", std::numeric_limits<double>::infinity()}}}
+    };
+    rec.setSelection(0, 0.25, 0.75);
+    for (const auto& invalid : cases) {
+        QVERIFY(!rec.applyEffect(0, invalid.effect, invalid.params));
+        QVERIFY(!rec.applyEffectToSelection(invalid.effect, invalid.params));
+        QCOMPARE(rec.getWaveformData(0, 0, 10000), original);
+        QCOMPARE(rec.canUndo(), canUndo);
+        QVERIFY(rec.canRedo());
+        QVERIFY(!rec.isProjectModified());
+    }
+    QCOMPARE(errors.size(), static_cast<qsizetype>(cases.size() * 2));
+    QVERIFY(rec.applyEffectToSelection("Amplify", {{"gain", 0.5}}));
+    QVERIFY(rec.isProjectModified());
+    QVERIFY(rec.undo());
+    QCOMPARE(rec.getWaveformData(0, 0, 10000), original);
+
+    // A valid project can contain extreme finite floats. A feedback effect
+    // that overflows internally must not commit a NaN or change history.
+    const QString extreme = dir.filePath("extreme.sceproj");
+    QVERIFY(QFile::copy(project, extreme));
+    {
+        QSqlDatabase db = QSqlDatabase::addDatabase("QSQLITE", "effect_extreme");
+        db.setDatabaseName(extreme);
+        QVERIFY(db.open());
+        std::vector<float> huge(16, std::numeric_limits<float>::max());
+        QSqlQuery query(db);
+        query.prepare("UPDATE tracks SET audio_blob = ?");
+        query.addBindValue(QByteArray(reinterpret_cast<const char*>(huge.data()),
+                                      static_cast<qsizetype>(huge.size() * sizeof(float))));
+        QVERIFY(query.exec());
+    }
+    QSqlDatabase::removeDatabase("effect_extreme");
+    QVERIFY(rec.openProject(extreme));
+    const auto originalExtreme = rec.getWaveformData(0, 0, 8);
+    QVERIFY(!originalExtreme.isEmpty());
+    QVERIFY(!rec.canUndo());
+    QVERIFY(!rec.isProjectModified());
+    QVERIFY(!rec.applyEffect(0, "Delay", {{"delaySec", 1.0 / 48000.0}, {"feedback", 0.99}, {"mix", 0.0}}));
+    QVERIFY(errors.last()[0].toString().contains("invalid audio"));
+    QCOMPARE(rec.getWaveformData(0, 0, 8), originalExtreme);
+    QVERIFY(!rec.canUndo());
+    QVERIFY(!rec.isProjectModified());
     rec.shutdown();
 }
 

@@ -16,7 +16,7 @@ A unified Linux desktop application combining a **4-deck DJ mixing engine** and 
 
 ### Recording Mode
 - Multi-track recording and playback through PortAudio
-- In-memory multi-track editing (cut, copy, paste, undo/redo); select a track and Shift-drag on its waveform to select a range. Edits modify samples and use snapshot-based undo; stop or pause recording before editing. Mixer/routing settings are not separate undo steps.
+- In-memory multi-track editing (cut, copy, paste, undo/redo); select a track and Shift-drag on its waveform to select a range. Edits modify samples and use snapshot-based undo; stop or pause recording before editing. Mixer/routing settings are not separate undo steps. Effect parameters outside safe numeric ranges are rejected without changing audio or undo history.
 - Per-track FX rack with dynamic per-effect parameter controls (`Amplify`, `Normalize`, `Fade In`, `Fade Out`, `Low Pass Filter`, `High Pass Filter`, `Compressor`, `Reverb`, `Delay`, `Noise Reduction`)
 - Multi-format import & export via FFmpeg (`WAV`, `FLAC`, `MP3`, `OGG`, `M4A`, `AIFF`)
 - SQLite-backed Soundcore project save/load (`.sceproj`); older Soundcore-generated `.aup3` files can still be opened. Native Audacity `.aup3` projects are **not** supported.

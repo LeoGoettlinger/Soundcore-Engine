@@ -126,6 +126,8 @@ signals:
     void errorOccurred(const QString& message);
 
 private:
+    bool applyEffectInternal(int trackIndex, bool selection, const QString& effectName,
+                             const QMap<QString, QVariant>& parameters);
     struct Impl;
     std::unique_ptr<Impl> pimpl;
 };

@@ -51,6 +51,39 @@ struct UndoSnapshot {
     double duration = 0.0;
 };
 
+// Reject values before converting them to float or frame counts. Ranges cover
+// the UI controls while keeping feedback and arithmetic bounded.
+static QString invalidEffectParameter(const QString& effect, const QMap<QString, QVariant>& params)
+{
+    auto invalid = [&](const char* key, double minimum, double maximum) -> QString {
+        const auto it = params.constFind(QString::fromLatin1(key));
+        if (it == params.cend()) return {};
+        bool ok = false;
+        const double value = it.value().toDouble(&ok);
+        return !ok || !std::isfinite(value) || value < minimum || value > maximum
+            ? QString::fromLatin1(key) : QString();
+    };
+    if (effect == "Normalize") return invalid("target", 0.0, 1.0);
+    if (effect == "Amplify") return invalid("gain", 0.0, 100.0);
+    if (effect == "Low Pass Filter" || effect == "High Pass Filter")
+        return invalid("frequency", 1.0, 384000.0);
+    if (effect == "Delay" || effect == "Reverb") {
+        QString bad = invalid("delaySec", 0.0, 60.0);
+        if (bad.isEmpty()) bad = invalid("feedback", -0.99, 0.99);
+        if (bad.isEmpty()) bad = invalid("mix", 0.0, 1.0);
+        return bad;
+    }
+    if (effect == "Compressor") {
+        QString bad = invalid("threshold", 0.0, 1.0);
+        if (bad.isEmpty()) bad = invalid("ratio", 1.0, 100.0);
+        return bad;
+    }
+    if (effect == "Distortion") return invalid("drive", 0.0, 100.0);
+    if (effect == "Bitcrusher") return invalid("bits", 1.0, 24.0);
+    if (effect == "Noise Reduction") return invalid("threshold", 0.0, 1.0);
+    return {};
+}
+
 static void applySimpleEffectToRange(std::vector<float>& samples,
                                      size_t startFrame,
                                      size_t endFrame,
@@ -212,11 +245,11 @@ struct AudacityIntegration::Impl {
 
     void pushUndo()
     {
-        ++revision;
         UndoSnapshot snap;
         snap.tracks = tracks;
         snap.duration = projectDuration;
         undoStack.append(std::move(snap));
+        ++revision;
         if (undoStack.size() > 25)
             undoStack.removeFirst();
         redoStack.clear();
@@ -1396,36 +1429,28 @@ QStringList AudacityIntegration::availableEffects() const
 
 bool AudacityIntegration::applyEffect(int trackIndex, const QString& effectName, const QMap<QString, QVariant>& parameters)
 {
-    if (!availableEffects().contains(effectName)) {
-        emit errorOccurred(tr("Unsupported recording effect: %1").arg(effectName));
-        return false;
-    }
-    {
-        QMutexLocker locker(&pimpl->mutex);
-        if (pimpl->recording) {
-            locker.unlock();
-            emit errorOccurred(tr("Stop or pause recording before editing tracks."));
-            return false;
-        }
-        if (trackIndex < 0 || trackIndex >= pimpl->tracks.size())
-            return false;
-        if (pimpl->tracks.at(trackIndex).samples.empty())
-            return false;
-        pimpl->pushUndo();
-        auto& s = pimpl->tracks[trackIndex].samples; // detach after snapshot
-        applySimpleEffectToRange(s, 0, s.size() / 2, pimpl->sampleRate, effectName, parameters);
-    }
-    emit trackWaveformChanged(trackIndex);
-    return true;
+    return applyEffectInternal(trackIndex, false, effectName, parameters);
 }
 
 bool AudacityIntegration::applyEffectToSelection(const QString& effectName, const QMap<QString, QVariant>& parameters)
+{
+    return applyEffectInternal(-1, true, effectName, parameters);
+}
+
+bool AudacityIntegration::applyEffectInternal(int trackIndex, bool selection,
+                                              const QString& effectName,
+                                              const QMap<QString, QVariant>& parameters)
 {
     if (!availableEffects().contains(effectName)) {
         emit errorOccurred(tr("Unsupported recording effect: %1").arg(effectName));
         return false;
     }
-    int trackIdx = -1;
+    const QString invalid = invalidEffectParameter(effectName, parameters);
+    if (!invalid.isEmpty()) {
+        emit errorOccurred(tr("Invalid parameter for %1: %2").arg(effectName, invalid));
+        return false;
+    }
+    QString error;
     {
         QMutexLocker locker(&pimpl->mutex);
         if (pimpl->recording) {
@@ -1433,22 +1458,38 @@ bool AudacityIntegration::applyEffectToSelection(const QString& effectName, cons
             emit errorOccurred(tr("Stop or pause recording before editing tracks."));
             return false;
         }
-        if (pimpl->selectedTrack < 0 || pimpl->selectedTrack >= pimpl->tracks.size())
-            return false;
-        trackIdx = pimpl->selectedTrack;
-        size_t totalFrames = pimpl->tracks.at(trackIdx).samples.size() / 2;
+        if (selection) trackIndex = pimpl->selectedTrack;
+        if (trackIndex < 0 || trackIndex >= pimpl->tracks.size()) return false;
+        const auto& samples = pimpl->tracks.at(trackIndex).samples;
+        const size_t totalFrames = samples.size() / 2;
         if (totalFrames == 0) return false;
-        size_t fStart = static_cast<size_t>(pimpl->selectionStartNorm * totalFrames);
-        size_t fEnd = static_cast<size_t>(pimpl->selectionEndNorm * totalFrames);
-        if (fEnd <= fStart) {
-            fStart = 0;
-            fEnd = totalFrames;
+        size_t start = selection ? static_cast<size_t>(pimpl->selectionStartNorm * totalFrames) : 0;
+        size_t end = selection ? static_cast<size_t>(pimpl->selectionEndNorm * totalFrames) : totalFrames;
+        if (end <= start) { start = 0; end = totalFrames; }
+        try {
+            // Compute and validate the entire result before changing audio or
+            // history. Extreme but finite project samples can still overflow.
+            auto result = samples;
+            applySimpleEffectToRange(result, start, end, pimpl->sampleRate, effectName, parameters);
+            if (!std::all_of(result.cbegin(), result.cend(), [](float value) { return std::isfinite(value); })) {
+                error = tr("Effect produced invalid audio; the track was not changed.");
+            } else {
+                auto editedTracks = pimpl->tracks;
+                editedTracks[trackIndex].samples = std::move(result);
+                pimpl->pushUndo();
+                pimpl->tracks = std::move(editedTracks);
+            }
+        } catch (const std::bad_alloc&) {
+            error = tr("Not enough memory to apply the effect.");
+        } catch (const std::length_error&) {
+            error = tr("Effect output is too large.");
         }
-        pimpl->pushUndo();
-        auto& s = pimpl->tracks[trackIdx].samples; // detach after snapshot
-        applySimpleEffectToRange(s, fStart, fEnd, pimpl->sampleRate, effectName, parameters);
     }
-    if (trackIdx >= 0) emit trackWaveformChanged(trackIdx);
+    if (!error.isEmpty()) {
+        emit errorOccurred(error);
+        return false;
+    }
+    emit trackWaveformChanged(trackIndex);
     return true;
 }
 
