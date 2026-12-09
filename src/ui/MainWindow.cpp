@@ -121,7 +121,7 @@ MainWindow::MainWindow(QWidget* parent)
     SettingsManager& settings = SettingsManager::instance();
     // Explicitly apply startup mode even if the combo already shows that item.
     onModeChanged(settings.startInDjMode() ? 0 : 1);
-    // Mode setup updates the status label; surface startup audio failures last.
+    // Surface startup audio failures after mode setup.
     applySavedAudioSettings();
     m_audacityIntegration->createProject(static_cast<int>(m_audioEngine->sampleRate()), 2);
     m_audacityIntegration->setupMixcastRecording();
@@ -354,7 +354,26 @@ void MainWindow::closeEvent(QCloseEvent* event)
         m_audacityIntegration->stopRecording();
     }
 
+    if (m_mixxxIntegration && m_mixxxIntegration->isRecording()) {
+        const auto reply = QMessageBox::question(this, tr("Confirm Exit"),
+            tr("DJ mix recording is currently in progress. Stop and exit?"),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (reply != QMessageBox::Yes) {
+            event->ignore();
+            return;
+        }
+    }
+
     if (m_recordWidget && !m_recordWidget->confirmProjectChange()) {
+        event->ignore();
+        return;
+    }
+    // Finalize only after all other exit prompts have been accepted. A failure
+    // must be shown while the window is still open, not during destruction.
+    if (m_mixxxIntegration && !m_mixxxIntegration->stopRecording()) {
+        QMessageBox::warning(this, tr("DJ mix recording failed"),
+            tr("The DJ mix could not be finalized and may be incomplete. "
+               "The application will remain open; see the status message for details."));
         event->ignore();
         return;
     }

@@ -291,6 +291,9 @@ struct MixxxIntegration::Impl {
     quint64 recordingGeneration = 0;
     double recordingSampleRate = 0.0;
     QString recordingPath;
+    // A callback failure can happen just before an exit/stop request, before
+    // its queued UI notification runs. Retain it until stop or a new take.
+    QString pendingRecordingError;
     AudioEncoder encoder;
     QMutex recordMutex;
 
@@ -1028,6 +1031,7 @@ bool MixxxIntegration::startRecording(const QString& filePath)
             error = pimpl->encoder.lastError();
         } else {
             ++pimpl->recordingGeneration;
+            pimpl->pendingRecordingError.clear();
             pimpl->recording = true;
             pimpl->recordingSampleRate = sr;
             pimpl->recordingPath = filePath;
@@ -1043,22 +1047,33 @@ bool MixxxIntegration::startRecording(const QString& filePath)
     return true;
 }
 
-void MixxxIntegration::stopRecording()
+bool MixxxIntegration::stopRecording()
 {
     QString error;
     QString path;
+    bool stopped = false;
     {
         QMutexLocker recLock(&pimpl->recordMutex);
-        if (!pimpl->recording) return;
-        if (!pimpl->encoder.close()) error = pimpl->encoder.lastError();
-        pimpl->recording = false;
-        ++pimpl->recordingGeneration;
-        path = pimpl->recordingPath;
-        pimpl->recordingPath.clear();
+        if (!pimpl->recording) {
+            error = pimpl->pendingRecordingError;
+            pimpl->pendingRecordingError.clear();
+            if (error.isEmpty()) return true;
+        } else {
+            if (!pimpl->encoder.close()) {
+                error = pimpl->encoder.lastError();
+                if (error.isEmpty()) error = tr("Could not finalize the output file.");
+            }
+            pimpl->recording = false;
+            ++pimpl->recordingGeneration;
+            path = pimpl->recordingPath;
+            pimpl->recordingPath.clear();
+            stopped = true;
+        }
     }
     if (!error.isEmpty()) emit errorOccurred(tr("DJ mix recording failed: %1").arg(error));
     else qInfo() << "DJ Mix recording stopped:" << path;
-    emit recordingStopped();
+    if (stopped) emit recordingStopped();
+    return error.isEmpty();
 }
 
 bool MixxxIntegration::isRecording() const
@@ -1314,6 +1329,7 @@ void MixxxIntegration::renderFrames(float* output, int frames, int outChannels, 
                 pimpl->encoder.close();
                 pimpl->recording = false;
                 pimpl->recordingPath.clear();
+                pimpl->pendingRecordingError = recordError;
                 failureGeneration = ++pimpl->recordingGeneration;
             }
         }

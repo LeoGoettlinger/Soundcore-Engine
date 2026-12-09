@@ -116,6 +116,7 @@ private slots:
     void testRecordingTransportTransitions();
     void testRecordingEditingAndHistory();
     void testRecordingModeAndProjectUi();
+    void testDjRecordingCloseGuard();
     void testStreamingPkceAndParsing();
     void testOAuthCallbackValidation();
     void testLogoutIgnoresLateTokenRefresh();
@@ -2029,6 +2030,125 @@ void SoundcoreTests::testRecordingModeAndProjectUi()
     QApplication::sendEvent(&window, &discardClose);
     QVERIFY(closePromptSeen);
     QVERIFY(discardClose.isAccepted());
+}
+
+void SoundcoreTests::testDjRecordingCloseGuard()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    MainWindow window;
+    auto* dj = window.findChild<MixxxIntegration*>();
+    auto* rec = window.findChild<AudacityIntegration*>();
+    auto* status = window.findChild<QLabel*>("applicationStatus");
+    QVERIFY(dj && rec && status);
+    AudioEngine::instance().setMode(AudioEngine::Mode::DJ);
+    QVERIFY(rec->createProject(48000, 2));
+    QVERIFY(rec->saveProject(dir.filePath("session.sceproj")));
+    const QString mix = dir.filePath("exit-mix.wav");
+    QVERIFY(dj->startRecording(mix));
+    std::vector<float> output(512 * 2, 0.0f);
+    dj->renderFrames(output.data(), 512, 2, AudioEngine::instance().sampleRate());
+
+    // The first confirmation can be declined without stopping the recording.
+    bool sawMixPrompt = false;
+    QTimer::singleShot(0, &window, [&]() {
+        auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+        if (box && box->text().contains("DJ mix recording") && box->button(QMessageBox::No)) {
+            sawMixPrompt = true;
+            box->button(QMessageBox::No)->click();
+        }
+    });
+    QCloseEvent declined;
+    QApplication::sendEvent(&window, &declined);
+    QVERIFY(sawMixPrompt);
+    QVERIFY(!declined.isAccepted());
+    QVERIFY(dj->isRecording());
+
+    // Accepting the DJ prompt but cancelling the project prompt must also
+    // leave the mix recording active.
+    rec->setTrackName(0, "Unsaved");
+    int mixPrompts = 0, projectPrompts = 0;
+    bool discard = false;
+    QTimer answer;
+    answer.setInterval(1);
+    connect(&answer, &QTimer::timeout, &window, [&]() {
+        auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+        if (!box) return;
+        if (box->text().contains("DJ mix recording") && box->button(QMessageBox::Yes)) {
+            ++mixPrompts;
+            box->button(QMessageBox::Yes)->click();
+        } else if (box->button(QMessageBox::Cancel) && box->button(QMessageBox::Discard)) {
+            ++projectPrompts;
+            box->button(discard ? QMessageBox::Discard : QMessageBox::Cancel)->click();
+        }
+    });
+    answer.start();
+    QCloseEvent cancelled;
+    QApplication::sendEvent(&window, &cancelled);
+    QVERIFY(!cancelled.isAccepted());
+    QCOMPARE(mixPrompts, 1);
+    QCOMPARE(projectPrompts, 1);
+    QVERIFY(dj->isRecording());
+
+    discard = true;
+    QCloseEvent accepted;
+    QApplication::sendEvent(&window, &accepted);
+    answer.stop();
+    QVERIFY(accepted.isAccepted());
+    QCOMPARE(mixPrompts, 2);
+    QCOMPARE(projectPrompts, 2);
+    QVERIFY(!dj->isRecording());
+    QVERIFY(AudioDecoder::decodeFile(mix, 48000, 2).valid);
+
+    // Callback failures are retained even before the queued notification runs.
+    QVERIFY(rec->saveProject(dir.filePath("session.sceproj")));
+    QVERIFY(dj->startRecording(dir.filePath("failure.wav")));
+    dj->renderFrames(output.data(), 512, 2, AudioEngine::instance().sampleRate() + 1234.0);
+    QVERIFY(!dj->isRecording());
+    bool sawFailure = false;
+    QTimer::singleShot(0, &window, [&]() {
+        auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+        if (box && box->windowTitle().contains("DJ mix recording failed")) {
+            sawFailure = true;
+            box->accept();
+        }
+    });
+    QCloseEvent failedClose;
+    QApplication::sendEvent(&window, &failedClose);
+    QVERIFY(sawFailure);
+    QVERIFY(!failedClose.isAccepted());
+    QVERIFY(status->text().contains("sample rate"));
+    QCoreApplication::processEvents();
+
+#ifdef Q_OS_LINUX
+    // Exercise an actual finalization failure if the platform permits opening
+    // /dev/full: buffered WAV output fails when flushed/closed.
+    if (QFileInfo::exists("/dev/full") && dj->startRecording("/dev/full")) {
+        int prompts = 0, warnings = 0;
+        QTimer errors;
+        errors.setInterval(1);
+        connect(&errors, &QTimer::timeout, &window, [&]() {
+            auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+            if (!box) return;
+            if (box->windowTitle() == "Confirm Exit") {
+                ++prompts;
+                box->button(QMessageBox::Yes)->click();
+            } else if (box->windowTitle().contains("DJ mix recording failed")) {
+                ++warnings;
+                box->accept();
+            }
+        });
+        errors.start();
+        QCloseEvent failedFinalization;
+        QApplication::sendEvent(&window, &failedFinalization);
+        errors.stop();
+        QCOMPARE(prompts, 1);
+        QCOMPARE(warnings, 1);
+        QVERIFY(!failedFinalization.isAccepted());
+        QVERIFY(!dj->isRecording());
+        QVERIFY(status->text().contains("DJ mix recording failed"));
+    }
+#endif
 }
 
 void SoundcoreTests::testRecordingExportSampleRate()

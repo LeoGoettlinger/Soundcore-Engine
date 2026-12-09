@@ -89,7 +89,8 @@ public:
 
     // Recording (Mixxx master recording via FFmpeg)
     bool startRecording(const QString& filePath);
-    void stopRecording();
+    // Returns false if finalizing failed, or a callback failure is pending.
+    bool stopRecording();
     bool isRecording() const;
 
     // Broadcasting

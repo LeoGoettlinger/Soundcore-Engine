@@ -148,6 +148,7 @@ Configurable sections in **Settings**:
 - Project and device sample rates must match during recording/playback; mismatches stop transport with an error. Export resampling is supported. If duplex opening fails, the engine may run output-only and reports that input is unavailable; the configured input is retained for a later retry.
 - Audio settings are saved preferences, not a guarantee that the stream accepted them. The Audio Settings tab shows the running configuration and warns when a device or setting could not be applied; missing saved devices are retained rather than silently replaced. Device enumeration occurs at engine initialization; a newly connected device may require an application restart before it appears.
 - UI transport requires an active audio stream (and the relevant input/output). Stopping or restarting the stream pauses recording/playback and finalizes DJ mix recording; resume manually after the device is ready.
+- Closing while a DJ mix is recording asks for confirmation. The mix is finalized only after other exit prompts are accepted; if finalization fails, the application stays open and reports that the file may be incomplete.
 - Mixcast HID commands and the channel labels below require verification on real hardware. They are default logical input assignments, not a guarantee of the audio device's physical channel order. DJ decks play loaded audio; they are not mapped to these live inputs.
 
 | Track | Default input label |
