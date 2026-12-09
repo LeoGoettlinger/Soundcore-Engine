@@ -12,6 +12,7 @@
 #include <QMouseEvent>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <vector>
 #include <deque>
@@ -113,6 +114,8 @@ private slots:
     void testMalformedProjectAndImportSafety();
     void testUnsavedProjectProtection();
     void testRecordingExportSampleRate();
+    void testEmptyRecordingProjectSafety();
+    void testExportProtectsProjectFile();
     void testRecordingInputSafety();
     void testRecordingTransportTransitions();
     void testRecordingEditingAndHistory();
@@ -2261,6 +2264,99 @@ void SoundcoreTests::testRecordingCloseCancellation()
     answer.stop();
     QVERIFY(accepted.isAccepted());
     QVERIFY(!rec->isRecording());
+}
+
+void SoundcoreTests::testEmptyRecordingProjectSafety()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    AudacityIntegration rec;
+    QVERIFY(rec.initialize());
+    QVERIFY(rec.createProject(48000, 2));
+
+    // A direct error handler may inspect the project; exporting an empty
+    // session must not emit while holding the same mutex.
+    int errors = 0;
+    connect(&rec, &AudacityIntegration::errorOccurred, &rec, [&](const QString& message) {
+        ++errors;
+        QVERIFY(message.contains("Nothing to export"));
+        QCOMPARE(rec.trackCount(), 1);
+        QCOMPARE(rec.trackName(0), QString("Track 1"));
+    });
+    QVERIFY(!rec.exportAudio(dir.filePath("empty.wav"), "WAV"));
+    QCOMPARE(errors, 1);
+    QVERIFY(!QFileInfo::exists(dir.filePath("empty.wav")));
+
+    // Empty audio is not the same as an untouched project. Mixcast setup must
+    // preserve unsaved names, routing, mixer values and undo history.
+    rec.setTrackName(0, "Custom input");
+    rec.setTrackInputChannel(0, 7);
+    rec.setTrackVolume(0, 0.5f);
+    QVERIFY(rec.addTrack());
+    QVERIFY(rec.canUndo());
+    QVERIFY(rec.isProjectModified());
+    rec.setupMixcastRecording();
+    QCOMPARE(rec.trackCount(), 2);
+    QCOMPARE(rec.trackName(0), QString("Custom input"));
+    QCOMPARE(rec.trackInputChannel(0), 7);
+    QCOMPARE(rec.trackVolume(0), 0.5f);
+    QVERIFY(rec.canUndo());
+    QVERIFY(rec.isProjectModified());
+
+    // A genuinely new session still receives the standard Mixcast tracks.
+    QVERIFY(rec.createProject(48000, 2));
+    rec.setupMixcastRecording();
+    QCOMPARE(rec.trackCount(), 14);
+    QVERIFY(!rec.isProjectModified());
+    rec.shutdown();
+}
+
+void SoundcoreTests::testExportProtectsProjectFile()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    AudacityIntegration rec;
+    QVERIFY(rec.initialize());
+    QVERIFY(rec.createProject(48000, 2));
+    QVERIFY(rec.startRecording());
+    auto input = makeSineStereo(48000, 0.05, 330);
+    std::vector<float> output(input.size());
+    rec.processAudio(input.data(), 2, output.data(), 2, static_cast<int>(input.size() / 2), 48000);
+    rec.stopRecording();
+    const QString project = dir.filePath("session.sceproj");
+    QVERIFY(rec.saveProject(project));
+    QFile file(project);
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    const QByteArray before = file.readAll();
+    file.close();
+    QSignalSpy errors(&rec, &AudacityIntegration::errorOccurred);
+    QVERIFY(!rec.exportAudio(project, "WAV"));
+    QCOMPARE(errors.size(), 1);
+    QVERIFY(errors.last()[0].toString().contains("current project"));
+
+    const QString symbolic = dir.filePath("link.wav");
+    if (QFile::link(project, symbolic)) {
+        QVERIFY(!rec.exportAudio(symbolic, "WAV"));
+        QVERIFY(errors.last()[0].toString().contains("current project"));
+    }
+    const QString hard = dir.filePath("hardlink.wav");
+    std::error_code ec;
+    std::filesystem::create_hard_link(std::filesystem::path(QFile::encodeName(project).constData()),
+                                      std::filesystem::path(QFile::encodeName(hard).constData()), ec);
+    if (!ec) {
+        QVERIFY(!rec.exportAudio(hard, "WAV"));
+        QVERIFY(errors.last()[0].toString().contains("current project"));
+    }
+    QVERIFY(file.open(QIODevice::ReadOnly));
+    QCOMPARE(file.readAll(), before);
+    file.close();
+    AudacityIntegration loaded;
+    QVERIFY(loaded.initialize());
+    QVERIFY(loaded.openProject(project));
+    QVERIFY(loaded.duration() > 0.0);
+    QVERIFY(rec.exportAudio(dir.filePath("mix.wav"), "WAV"));
+    loaded.shutdown();
+    rec.shutdown();
 }
 
 void SoundcoreTests::testRecordingExportSampleRate()

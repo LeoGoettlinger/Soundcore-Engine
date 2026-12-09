@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <new>
 #include <stdexcept>
@@ -1453,6 +1454,22 @@ bool AudacityIntegration::applyEffectToSelection(const QString& effectName, cons
 
 bool AudacityIntegration::exportAudio(const QString& filePath, const QString& format, int sampleRate, int bitDepth)
 {
+    // AudioEncoder truncates its destination. Never allow an export to replace
+    // the current project, including a symlink or hard link to that file.
+    const QString projectPath = currentProjectPath();
+    if (!projectPath.isEmpty()) {
+        bool sameFile = QFileInfo(projectPath).absoluteFilePath() == QFileInfo(filePath).absoluteFilePath();
+        if (!sameFile) {
+            std::error_code ec;
+            sameFile = std::filesystem::equivalent(
+                std::filesystem::path(QFile::encodeName(projectPath).constData()),
+                std::filesystem::path(QFile::encodeName(filePath).constData()), ec);
+        }
+        if (sameFile) {
+            emit errorOccurred(tr("Cannot export audio over the current project file."));
+            return false;
+        }
+    }
     std::vector<float> mixdown;
     int sr = 48000;
     int sourceRate = 48000;
@@ -1467,6 +1484,9 @@ bool AudacityIntegration::exportAudio(const QString& filePath, const QString& fo
             maxFrames = std::max(maxFrames, t.samples.size() / 2);
         }
         if (maxFrames == 0) {
+            // Direct error handlers may query the project; never emit under
+            // the project mutex or those handlers will deadlock.
+            locker.unlock();
             emit errorOccurred(tr("Nothing to export (all tracks are empty)"));
             return false;
         }
@@ -1540,7 +1560,8 @@ void AudacityIntegration::setupMixcastRecording()
 
     {
         QMutexLocker locker(&pimpl->mutex);
-        // Only reset if tracks are currently empty
+        // Only initialize a pristine, unnamed session. Empty tracks can still
+        // contain unsaved names, routing, mixer settings, or editing history.
         bool anyAudio = false;
         for (const auto& t : pimpl->tracks) {
             if (!t.samples.empty()) {
@@ -1548,7 +1569,8 @@ void AudacityIntegration::setupMixcastRecording()
                 break;
             }
         }
-        if (anyAudio || !pimpl->projectPath.isEmpty() || pimpl->recording)
+        if (anyAudio || !pimpl->projectPath.isEmpty() || pimpl->recording ||
+            pimpl->revision != pimpl->savedRevision)
             return;
 
         pimpl->undoStack.clear();
