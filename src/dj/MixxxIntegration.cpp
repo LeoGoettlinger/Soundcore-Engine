@@ -2,6 +2,7 @@
 #include "core/audio/AudioDecoder.h"
 #include "core/audio/AudioEncoder.h"
 #include "core/audio/AudioEngine.h"
+#include "core/audio/FileIdentity.h"
 #include "core/settings/SettingsManager.h"
 #include <QDateTime>
 #include <QDebug>
@@ -284,6 +285,7 @@ struct MixxxIntegration::Impl {
     std::array<DeckState, 4> decks;
     float crossfaderValue = 0.0f;
     float masterVolume = 0.85f;
+    QString protectedProjectPath;
     std::atomic<float> levelL{0.0f};
     std::atomic<float> levelR{0.0f};
 
@@ -1016,8 +1018,33 @@ bool MixxxIntegration::isEffectEnabled(int deck, int effectSlot) const
     return pimpl->decks[deck - 1].effects[effectSlot - 1].enabled;
 }
 
+void MixxxIntegration::setProtectedProjectPath(const QString& filePath)
+{
+    QMutexLocker locker(&pimpl->mutex);
+    pimpl->protectedProjectPath = filePath;
+}
+
 bool MixxxIntegration::startRecording(const QString& filePath)
 {
+    QString projectPath;
+    QStringList deckPaths;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        projectPath = pimpl->protectedProjectPath;
+        for (const auto& deck : pimpl->decks) deckPaths.append(deck.filePath);
+    }
+    // Check outside the audio/deck locks; emitting an error while locked could
+    // deadlock a listener that reads deck state.
+    if (AudioFileSafety::sameFile(projectPath, filePath)) {
+        emit errorOccurred(tr("Cannot record a DJ mix over the current project file."));
+        return false;
+    }
+    for (const QString& path : deckPaths) {
+        if (AudioFileSafety::sameFile(path, filePath)) {
+            emit errorOccurred(tr("Cannot record a DJ mix over a loaded deck track."));
+            return false;
+        }
+    }
     QString error;
     bool started = false;
     {

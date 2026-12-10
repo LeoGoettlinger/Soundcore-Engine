@@ -88,6 +88,8 @@ public:
     bool isEffectEnabled(int deck, int effectSlot) const;
 
     // Recording (Mixxx master recording via FFmpeg)
+    // The host can protect its current recording-project file from mix output.
+    void setProtectedProjectPath(const QString& filePath);
     bool startRecording(const QString& filePath);
     // Returns false if finalizing failed, or a callback failure is pending.
     bool stopRecording();

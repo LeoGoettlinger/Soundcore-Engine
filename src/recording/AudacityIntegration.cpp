@@ -2,6 +2,7 @@
 #include "core/audio/AudioDecoder.h"
 #include "core/audio/AudioEncoder.h"
 #include "core/audio/AudioEngine.h"
+#include "core/audio/FileIdentity.h"
 #include <QByteArray>
 #include <QDateTime>
 #include <QDebug>
@@ -21,7 +22,6 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
-#include <filesystem>
 #include <limits>
 #include <new>
 #include <stdexcept>
@@ -1497,19 +1497,9 @@ bool AudacityIntegration::exportAudio(const QString& filePath, const QString& fo
 {
     // AudioEncoder truncates its destination. Never allow an export to replace
     // the current project, including a symlink or hard link to that file.
-    const QString projectPath = currentProjectPath();
-    if (!projectPath.isEmpty()) {
-        bool sameFile = QFileInfo(projectPath).absoluteFilePath() == QFileInfo(filePath).absoluteFilePath();
-        if (!sameFile) {
-            std::error_code ec;
-            sameFile = std::filesystem::equivalent(
-                std::filesystem::path(QFile::encodeName(projectPath).constData()),
-                std::filesystem::path(QFile::encodeName(filePath).constData()), ec);
-        }
-        if (sameFile) {
-            emit errorOccurred(tr("Cannot export audio over the current project file."));
-            return false;
-        }
+    if (AudioFileSafety::sameFile(currentProjectPath(), filePath)) {
+        emit errorOccurred(tr("Cannot export audio over the current project file."));
+        return false;
     }
     std::vector<float> mixdown;
     int sr = 48000;

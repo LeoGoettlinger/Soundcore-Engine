@@ -42,6 +42,15 @@ MainWindow::MainWindow(QWidget* parent)
 
     m_mixxxIntegration->initialize();
     m_audacityIntegration->initialize();
+    // Keep DJ mix output away from the current recording project, including
+    // when the project is opened, saved under a new name, or reset.
+    connect(m_audacityIntegration, &AudacityIntegration::projectCreated,
+            m_mixxxIntegration, &MixxxIntegration::setProtectedProjectPath);
+    connect(m_audacityIntegration, &AudacityIntegration::projectOpened,
+            m_mixxxIntegration, &MixxxIntegration::setProtectedProjectPath);
+    connect(m_audacityIntegration, &AudacityIntegration::projectSaved,
+            m_mixxxIntegration, &MixxxIntegration::setProtectedProjectPath);
+    m_mixxxIntegration->setProtectedProjectPath(m_audacityIntegration->currentProjectPath());
 
     m_djWidget = new DjModeWidget(m_mixxxIntegration);
     m_djWidget->setAudioEngine(m_audioEngine);

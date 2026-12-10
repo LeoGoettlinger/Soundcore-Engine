@@ -122,6 +122,7 @@ private slots:
     void testRecordingEffectValidation();
     void testRecordingModeAndProjectUi();
     void testDjRecordingCloseGuard();
+    void testDjMixOutputProtection();
     void testRecordingCloseCancellation();
     void testStreamingPkceAndParsing();
     void testOAuthCallbackValidation();
@@ -2119,6 +2120,82 @@ void SoundcoreTests::testRecordingModeAndProjectUi()
     QApplication::sendEvent(&window, &discardClose);
     QVERIFY(closePromptSeen);
     QVERIFY(discardClose.isAccepted());
+}
+
+void SoundcoreTests::testDjMixOutputProtection()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString track = dir.filePath("track.wav");
+    QVERIFY(AudioEncoder::encodeBuffer(track, "WAV", makeSineStereo(48000, 0.1, 440), 48000, 2, 16));
+    QFile source(track);
+    QVERIFY(source.open(QIODevice::ReadOnly));
+    const QByteArray sourceBytes = source.readAll();
+    source.close();
+    MixxxIntegration dj;
+    QVERIFY(dj.initialize());
+    QVERIFY(dj.loadTrack(3, track));
+    dj.play(3);
+    QSignalSpy errors(&dj, &MixxxIntegration::errorOccurred);
+    connect(&dj, &MixxxIntegration::errorOccurred, &dj, [&](const QString&) {
+        // Error delivery is outside the deck mutex.
+        QCOMPARE(dj.trackPath(3), track);
+    });
+    QVERIFY(!dj.startRecording(track));
+    QVERIFY(dj.isPlaying(3));
+    QVERIFY(!dj.isRecording());
+    QVERIFY(errors.last()[0].toString().contains("loaded deck"));
+    const QString symlink = dir.filePath("deck-symlink.wav");
+    if (QFile::link(track, symlink)) {
+        QVERIFY(!dj.startRecording(symlink));
+        QVERIFY(errors.last()[0].toString().contains("loaded deck"));
+    }
+    const QString hardlink = dir.filePath("deck-hardlink.wav");
+    std::error_code ec;
+    std::filesystem::create_hard_link(std::filesystem::path(QFile::encodeName(track).constData()),
+                                      std::filesystem::path(QFile::encodeName(hardlink).constData()), ec);
+    if (!ec) {
+        QVERIFY(!dj.startRecording(hardlink));
+        QVERIFY(errors.last()[0].toString().contains("loaded deck"));
+    }
+    QVERIFY(source.open(QIODevice::ReadOnly));
+    QCOMPARE(source.readAll(), sourceBytes);
+    source.close();
+    QVERIFY(dj.startRecording(dir.filePath("mix.wav")));
+    std::vector<float> out(512 * 2, 0.0f);
+    dj.renderFrames(out.data(), 512, 2, AudioEngine::instance().sampleRate());
+    QVERIFY(dj.stopRecording());
+    QVERIFY(AudioDecoder::decodeFile(dir.filePath("mix.wav"), 48000, 2).valid);
+    dj.shutdown();
+
+    // MainWindow supplies and updates the separate recording project's path.
+    MainWindow window;
+    auto* project = window.findChild<AudacityIntegration*>();
+    auto* mix = window.findChild<MixxxIntegration*>();
+    auto* status = window.findChild<QLabel*>("applicationStatus");
+    QVERIFY(project && mix && status);
+    const QString projectPath = dir.filePath("project.wav");
+    QVERIFY(project->createProject(48000, 2));
+    QVERIFY(project->saveProject(projectPath));
+    QFile projectFile(projectPath);
+    QVERIFY(projectFile.open(QIODevice::ReadOnly));
+    const QByteArray projectBytes = projectFile.readAll();
+    projectFile.close();
+    QVERIFY(!mix->startRecording(projectPath));
+    QVERIFY(status->text().contains("current project"));
+    const QString projectLink = dir.filePath("project-link.wav");
+    if (QFile::link(projectPath, projectLink)) {
+        QVERIFY(!mix->startRecording(projectLink));
+        QVERIFY(status->text().contains("current project"));
+    }
+    QVERIFY(projectFile.open(QIODevice::ReadOnly));
+    QCOMPARE(projectFile.readAll(), projectBytes);
+    projectFile.close();
+    const QString newProject = dir.filePath("second-project.wav");
+    QVERIFY(project->saveProject(newProject));
+    QVERIFY(!mix->startRecording(newProject));
+    QVERIFY(project->openProject(projectPath));
+    QVERIFY(!mix->startRecording(projectPath));
 }
 
 void SoundcoreTests::testDjRecordingCloseGuard()
