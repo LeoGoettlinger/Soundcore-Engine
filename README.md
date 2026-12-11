@@ -38,7 +38,7 @@ A unified Linux desktop application combining a **4-deck DJ mixing engine** and 
 - Switching away from recording mode pauses playback or capture and preserves the playhead and captured samples. Switching away from DJ mode pauses decks and finalizes an active mix recording.
 - Mono device output is the average of the processed left and right channels in both DJ and recording modes; out-of-phase stereo content can cancel. DJ mix recordings remain stereo.
 - `RingBuffer` is a single-producer/single-consumer utility: reading, peeking and RMS inspection must share one consumer; clearing or destroying it requires both sides to stop. Full buffers accept only available frames rather than overwriting unread audio.
-- Device-facing audio clients can receive input or mix output via their own ring buffers. Arbitrary client-to-client routing is not implemented; capture-buffer overflow reports an xrun and can drop incoming frames.
+- Device-facing audio clients can receive input or mix output via their own ring buffers. Arbitrary client-to-client routing is not implemented; capture-buffer overflow reports an xrun and can drop incoming frames. Repeated device and capture-buffer xruns are coalesced while a UI notification is pending.
 - **Settings Persistence** via INI configuration (`~/.config/SoundcoreEngine/settings.ini`)
 - **GPLv3** open-source license
 

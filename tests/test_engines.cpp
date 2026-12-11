@@ -104,6 +104,7 @@ private slots:
     void testAudioSettingsPreferences();
     void testAudioModeTransitions();
     void testAudioClientRouting();
+    void testCoalescedAudioXruns();
     void testAudioStreamFallbackAndRestart();
     void testUnexpectedAudioStreamStop();
     void testTransportWhenAudioStreamStops();
@@ -751,6 +752,8 @@ void SoundcoreTests::testAudioClientRouting()
     // Full capture buffers drop new frames but deliver one coalesced xrun.
     engine.processAudioBlock(input, 2, nullptr, 0, 4);
     engine.processAudioBlock(input, 2, nullptr, 0, 4);
+    // Device and capture buffer overruns share the same pending notification.
+    AudioEngine::paCallback(nullptr, nullptr, 0, nullptr, paOutputUnderflow, &engine);
     QCOMPARE(xruns.size(), 0);
     QCoreApplication::processEvents();
     QCOMPARE(xruns.size(), 1);
@@ -778,6 +781,44 @@ void SoundcoreTests::testAudioClientRouting()
     QCOMPARE(captureMono.availableRead(), 4);
     QCOMPARE(monitorStereo.availableRead(), 4);
     QCOMPARE(xruns.size(), 1);
+}
+
+void SoundcoreTests::testCoalescedAudioXruns()
+{
+    AudioEngine engine;
+    QSignalSpy xruns(&engine, &AudioEngine::xrunOccurred);
+    const PaStreamCallbackFlags flags[] = {
+        paInputUnderflow, paInputOverflow, paOutputUnderflow, paOutputOverflow
+    };
+    // Each distinct PortAudio loss/underrun flag generates a notification.
+    for (const auto flag : flags) {
+        const int before = xruns.size();
+        QCOMPARE(AudioEngine::paCallback(nullptr, nullptr, 0, nullptr, flag, &engine), int(paContinue));
+        QCOMPARE(xruns.size(), before);
+        QCoreApplication::processEvents();
+        QCOMPARE(xruns.size(), before + 1);
+    }
+    AudioEngine::paCallback(nullptr, nullptr, 0, nullptr, paPrimingOutput, &engine);
+    QCoreApplication::processEvents();
+    QCOMPARE(xruns.size(), 4); // Normal priming is not an xrun.
+
+    // Concurrent callback bursts must queue only one event while the owning
+    // thread is busy; a new event can be delivered after the queue is drained.
+    std::vector<std::thread> writers;
+    for (int i = 0; i < 4; ++i) {
+        writers.emplace_back([&engine, i]() {
+            const auto flag = i % 2 ? paInputOverflow : paOutputUnderflow;
+            for (int n = 0; n < 1000; ++n)
+                AudioEngine::paCallback(nullptr, nullptr, 0, nullptr, flag, &engine);
+        });
+    }
+    for (auto& writer : writers) writer.join();
+    QCOMPARE(xruns.size(), 4);
+    QCoreApplication::processEvents();
+    QCOMPARE(xruns.size(), 5);
+    AudioEngine::paCallback(nullptr, nullptr, 0, nullptr, paInputUnderflow, &engine);
+    QCoreApplication::processEvents();
+    QCOMPARE(xruns.size(), 6);
 }
 
 void SoundcoreTests::testSampleRateConverterBackpressure()

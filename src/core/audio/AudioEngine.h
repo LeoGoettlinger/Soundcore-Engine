@@ -145,6 +145,7 @@ private:
                           void* userData);
     bool closeProcessingStream();
     void checkStreamHealth();
+    void queueXrun();
     void processAudio(const float* input, float* output, unsigned long frames);
     void processAudioBlock(const float* input, int inChannels, float* output, int outChannels,
                            unsigned long frames);

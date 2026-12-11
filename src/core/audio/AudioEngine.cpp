@@ -24,7 +24,7 @@ struct AudioEngine::Impl {
     RingBuffer* mixBuffer = nullptr;
     SampleRateConverter* src = nullptr;
     std::atomic<bool> running{false};
-    std::atomic<bool> clientXrunPending{false};
+    std::atomic<bool> xrunPending{false};
     std::atomic<float> rmsLeft{0.0f};
     std::atomic<float> rmsRight{0.0f};
     std::atomic<int> testToneSamplesLeft{0};
@@ -531,15 +531,8 @@ void AudioEngine::processAudioBlock(const float* input, int inChannels, float* o
             inputOverflow |= written < static_cast<int>(frames);
         }
     }
-    // Avoid flooding the UI queue when a client remains full. Device xruns use
-    // the same signal; like that path, delivery is queued from the audio thread.
-    if (inputOverflow && !pimpl->clientXrunPending.exchange(true, std::memory_order_relaxed)) {
-        const bool queued = QMetaObject::invokeMethod(this, [this]() {
-            pimpl->clientXrunPending.store(false, std::memory_order_relaxed);
-            emit xrunOccurred();
-        }, Qt::QueuedConnection);
-        if (!queued) pimpl->clientXrunPending.store(false, std::memory_order_relaxed);
-    }
+    // Device and capture-buffer xruns share one pending UI notification.
+    if (inputOverflow) queueXrun();
 
     // 3. Test tone generator (additive)
     int toneLeft = pimpl->testToneSamplesLeft.load(std::memory_order_relaxed);
@@ -585,6 +578,18 @@ void AudioEngine::processAudioBlock(const float* input, int inChannels, float* o
     }
 }
 
+void AudioEngine::queueXrun()
+{
+    // Qt queued invocation may allocate; this limits queue growth but does
+    // not make the existing audio callback hard real-time safe.
+    if (pimpl->xrunPending.exchange(true, std::memory_order_relaxed)) return;
+    const bool queued = QMetaObject::invokeMethod(this, [this]() {
+        pimpl->xrunPending.store(false, std::memory_order_relaxed);
+        emit xrunOccurred();
+    }, Qt::QueuedConnection);
+    if (!queued) pimpl->xrunPending.store(false, std::memory_order_relaxed);
+}
+
 int AudioEngine::paCallback(const void* input, void* output,
                             unsigned long frameCount,
                             const PaStreamCallbackTimeInfo* timeInfo,
@@ -594,9 +599,8 @@ int AudioEngine::paCallback(const void* input, void* output,
     Q_UNUSED(timeInfo);
     AudioEngine* engine = static_cast<AudioEngine*>(userData);
 
-    if (statusFlags & (paInputOverflow | paOutputUnderflow)) {
-        QMetaObject::invokeMethod(engine, "xrunOccurred", Qt::QueuedConnection);
-    }
+    if (statusFlags & (paInputUnderflow | paInputOverflow | paOutputUnderflow | paOutputOverflow))
+        engine->queueXrun();
 
     const float* in = static_cast<const float*>(input);
     float* out = static_cast<float*>(output);
