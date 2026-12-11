@@ -71,7 +71,9 @@ public:
     bool isProcessing() const;
 
     // Diagnostics / Test tone
-    void playTestTone(int durationMs = 500, double frequencyHz = 440.0);
+    // Control thread only. Requires an active output; requests replace any
+    // previous test tone and are discarded when the stream stops.
+    bool playTestTone(int durationMs = 500, double frequencyHz = 440.0);
     float outputRmsLeft() const;
     float outputRmsRight() const;
 

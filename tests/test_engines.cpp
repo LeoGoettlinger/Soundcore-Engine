@@ -107,6 +107,7 @@ private slots:
     void testCoalescedAudioXruns();
     void testAudioStreamFallbackAndRestart();
     void testUnexpectedAudioStreamStop();
+    void testAudioTestToneSafety();
     void testTransportWhenAudioStreamStops();
     void testAudioEncodeDecodeRoundTrip();
     void testDecoderErrorsAndResampling();
@@ -484,6 +485,93 @@ void SoundcoreTests::testUnexpectedAudioStreamStop()
     QCOMPARE(stopped.size(), 5);
     engine.shutdown();
     fakeStream = nullptr;
+}
+
+void SoundcoreTests::testAudioTestToneSafety()
+{
+    FakeAudioStream backend;
+    fakeStream = &backend;
+    AudioEngine engine;
+    engine.m_streamApi.open = &fakeOpen;
+    engine.m_streamApi.start = &fakeStart;
+    engine.m_streamApi.stop = &fakeStop;
+    engine.m_streamApi.isActive = &fakeIsActive;
+    engine.m_streamApi.close = &fakeClose;
+    engine.m_streamApi.terminate = &fakeTerminate;
+    engine.m_initialized = true;
+    PaStreamParameters output{};
+    output.device = 3; output.channelCount = 2; output.sampleFormat = paFloat32;
+    QVERIFY(engine.applyOutputDevice(output, "fake-out"));
+    QSignalSpy errors(&engine, &AudioEngine::errorOccurred);
+    QVERIFY(!engine.playTestTone());
+    QVERIFY(errors.last()[0].toString().contains("no active audio output"));
+    QVERIFY(engine.startProcessing());
+
+    // Invalid requests must not poison audio or replace a valid pending tone.
+    QVERIFY(engine.playTestTone(1, 1000.0)); // 48 frames at 48 kHz
+    const std::vector<std::pair<int, double>> invalid = {
+        {0, 440.0}, {-1, 440.0}, {60001, 440.0}, {std::numeric_limits<int>::max(), 440.0},
+        {1, 0.0}, {1, -1.0}, {1, 24001.0},
+        {1, std::numeric_limits<double>::quiet_NaN()}, {1, std::numeric_limits<double>::infinity()}
+    };
+    for (const auto& [duration, frequency] : invalid)
+        QVERIFY(!engine.playTestTone(duration, frequency));
+    std::vector<float> samples(128 * 2, 123.0f);
+    engine.processAudioBlock(nullptr, 0, samples.data(), 2, 128);
+    QVERIFY(std::abs(samples[2]) > 0.001f);
+    for (size_t f = 0; f < 128; ++f) {
+        QVERIFY(std::isfinite(samples[f * 2]));
+        QCOMPARE(samples[f * 2], samples[f * 2 + 1]);
+        if (f >= 48) QCOMPARE(samples[f * 2], 0.0f);
+    }
+
+    // A newer request replaces both frequency and remaining duration.
+    QVERIFY(engine.playTestTone(5, 500.0));
+    engine.processAudioBlock(nullptr, 0, samples.data(), 2, 10);
+    QVERIFY(engine.playTestTone(1, 2000.0));
+    engine.processAudioBlock(nullptr, 0, samples.data(), 2, 64);
+    QCOMPARE(samples[0], 0.0f); // New request starts at phase zero.
+    QVERIFY(std::abs(samples[2] - 0.2f * std::sin(2.0 * M_PI * 2000.0 / 48000.0)) < 1e-6f);
+    for (size_t f = 48; f < 64; ++f) QCOMPARE(samples[f * 2], 0.0f);
+
+    // Neither a pending tone nor a partially played one survives a restart.
+    QVERIFY(engine.playTestTone(600, 440.0));
+    engine.stopProcessing();
+    QVERIFY(engine.startProcessing());
+    engine.processAudioBlock(nullptr, 0, samples.data(), 2, 64);
+    QVERIFY(std::all_of(samples.begin(), samples.begin() + 128, [](float value) { return value == 0.0f; }));
+    QVERIFY(engine.playTestTone(600, 440.0));
+    engine.processAudioBlock(nullptr, 0, samples.data(), 2, 64);
+    engine.stopProcessing();
+    QVERIFY(engine.startProcessing());
+    engine.processAudioBlock(nullptr, 0, samples.data(), 2, 64);
+    QVERIFY(std::all_of(samples.begin(), samples.begin() + 128, [](float value) { return value == 0.0f; }));
+    engine.shutdown();
+
+    AudioEngine inputOnly;
+    inputOnly.m_streamApi.open = &fakeOpen;
+    inputOnly.m_streamApi.start = &fakeStart;
+    inputOnly.m_streamApi.stop = &fakeStop;
+    inputOnly.m_streamApi.isActive = &fakeIsActive;
+    inputOnly.m_streamApi.close = &fakeClose;
+    inputOnly.m_streamApi.terminate = &fakeTerminate;
+    inputOnly.m_initialized = true;
+    PaStreamParameters input{};
+    input.device = 2; input.channelCount = 2; input.sampleFormat = paFloat32;
+    QVERIFY(inputOnly.applyInputDevice(input, "fake-in"));
+    QVERIFY(inputOnly.startProcessing());
+    QCOMPARE(inputOnly.activeOutputChannels(), 0);
+    QVERIFY(!inputOnly.playTestTone());
+    inputOnly.shutdown();
+    fakeStream = nullptr;
+
+    // The settings dialog must show the failure where the test button lives.
+    AudioEngine::instance().stopProcessing();
+    SettingsDialog dialog(nullptr);
+    auto* status = dialog.findChild<QLabel*>("audioConfigurationStatus");
+    QVERIFY(status);
+    QVERIFY(QMetaObject::invokeMethod(&dialog, "onTestAudio"));
+    QVERIFY(status->text().contains("no active audio output"));
 }
 
 void SoundcoreTests::testTransportWhenAudioStreamStops()

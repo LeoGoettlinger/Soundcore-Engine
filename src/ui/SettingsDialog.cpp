@@ -350,7 +350,10 @@ void SettingsDialog::updateStreamingStatus()
 
 void SettingsDialog::onTestAudio()
 {
-    AudioEngine::instance().playTestTone(600, 440.0);
+    if (!AudioEngine::instance().playTestTone(600, 440.0))
+        m_audioStatusLabel->setText(tr("Cannot play test tone: no active audio output stream."));
+    else
+        updateAudioStatus();
 }
 
 void SettingsDialog::onAddMusicFolder()

@@ -7,6 +7,8 @@
 #include <QTimer>
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <cstdint>
 #include <cmath>
 #include <limits>
 #include <vector>
@@ -27,8 +29,12 @@ struct AudioEngine::Impl {
     std::atomic<bool> xrunPending{false};
     std::atomic<float> rmsLeft{0.0f};
     std::atomic<float> rmsRight{0.0f};
-    std::atomic<int> testToneSamplesLeft{0};
-    std::atomic<double> testToneFreq{440.0};
+    // A request packs duration and frequency into one atomic word. The
+    // callback consumes it once; newer requests cannot be lost by a callback
+    // writing back the previous tone's remaining duration.
+    std::atomic<std::uint64_t> testToneRequest{0};
+    int testToneSamplesLeft = 0;       // Callback only, except after stop.
+    double testToneFreq = 440.0;
     double testTonePhase = 0.0;
 };
 
@@ -436,6 +442,11 @@ bool AudioEngine::closeProcessingStream()
     }
     m_activeInputChannels.store(0);
     m_activeOutputChannels.store(0);
+    // Pa_StopStream/CloseStream have returned; no callback may still access
+    // the active tone state. Do not replay a stale tone after a restart.
+    pimpl->testToneRequest.store(0, std::memory_order_relaxed);
+    pimpl->testToneSamplesLeft = 0;
+    pimpl->testTonePhase = 0.0;
     return true;
 }
 
@@ -467,11 +478,27 @@ bool AudioEngine::isProcessing() const
     return pimpl->running.load();
 }
 
-void AudioEngine::playTestTone(int durationMs, double frequencyHz)
+bool AudioEngine::playTestTone(int durationMs, double frequencyHz)
 {
-    pimpl->testToneFreq.store(frequencyHz);
-    int samples = static_cast<int>((m_sampleRate * durationMs) / 1000.0);
-    pimpl->testToneSamplesLeft.store(samples);
+    if (durationMs <= 0 || durationMs > 60000 || !std::isfinite(frequencyHz) ||
+        frequencyHz < 1.0 || frequencyHz > m_sampleRate * 0.5) {
+        emit errorOccurred(tr("Invalid test tone duration or frequency."));
+        return false;
+    }
+    if (!isProcessing() || activeOutputChannels() <= 0) {
+        emit errorOccurred(tr("Cannot play test tone: no active audio output stream."));
+        return false;
+    }
+    const double count = m_sampleRate * durationMs / 1000.0;
+    if (count < 1.0 || count > std::numeric_limits<int>::max()) {
+        emit errorOccurred(tr("Invalid test tone duration or frequency."));
+        return false;
+    }
+    const auto samples = static_cast<std::uint32_t>(count);
+    const auto frequencyBits = std::bit_cast<std::uint32_t>(static_cast<float>(frequencyHz));
+    const auto request = (static_cast<std::uint64_t>(samples) << 32) | frequencyBits;
+    pimpl->testToneRequest.store(request, std::memory_order_relaxed);
+    return true;
 }
 
 float AudioEngine::outputRmsLeft() const
@@ -535,11 +562,15 @@ void AudioEngine::processAudioBlock(const float* input, int inChannels, float* o
     if (inputOverflow) queueXrun();
 
     // 3. Test tone generator (additive)
-    int toneLeft = pimpl->testToneSamplesLeft.load(std::memory_order_relaxed);
-    if (toneLeft > 0 && output && outChannels > 0) {
-        double freq = pimpl->testToneFreq.load(std::memory_order_relaxed);
-        double phaseInc = 2.0 * M_PI * freq / m_sampleRate;
-        int n = std::min(toneLeft, static_cast<int>(frames));
+    if (output && outChannels > 0) {
+        const auto request = pimpl->testToneRequest.exchange(0, std::memory_order_relaxed);
+        if (request != 0) {
+            pimpl->testToneSamplesLeft = static_cast<int>(request >> 32);
+            pimpl->testToneFreq = std::bit_cast<float>(static_cast<std::uint32_t>(request));
+            pimpl->testTonePhase = 0.0;
+        }
+        const int n = std::min(pimpl->testToneSamplesLeft, static_cast<int>(frames));
+        const double phaseInc = 2.0 * M_PI * pimpl->testToneFreq / m_sampleRate;
         for (int f = 0; f < n; ++f) {
             float s = 0.2f * static_cast<float>(std::sin(pimpl->testTonePhase));
             pimpl->testTonePhase += phaseInc;
@@ -549,7 +580,7 @@ void AudioEngine::processAudioBlock(const float* input, int inChannels, float* o
                 output[f * outChannels + c] += s;
             }
         }
-        pimpl->testToneSamplesLeft.store(toneLeft - n, std::memory_order_relaxed);
+        pimpl->testToneSamplesLeft -= n;
     }
 
     // 4. Soft limiter & RMS meter calculation
