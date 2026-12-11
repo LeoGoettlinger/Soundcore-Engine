@@ -105,6 +105,7 @@ private slots:
     void testAudioModeTransitions();
     void testAudioClientRouting();
     void testAudioStreamFallbackAndRestart();
+    void testUnexpectedAudioStreamStop();
     void testTransportWhenAudioStreamStops();
     void testAudioEncodeDecodeRoundTrip();
     void testDecoderErrorsAndResampling();
@@ -284,6 +285,7 @@ struct FakeAudioStream {
     PaStreamCallback* callback = nullptr;
     void* callbackData = nullptr;
     bool failStart = false;
+    PaError activeResult = 1;
 };
 FakeAudioStream* fakeStream = nullptr;
 PaError fakeOpen(PaStream** stream, const PaStreamParameters* input, const PaStreamParameters* output,
@@ -307,6 +309,7 @@ PaError fakeStart(PaStream*)
     fakeStream->callback(nullptr, nullptr, 1, nullptr, 0, fakeStream->callbackData);
     return paNoError;
 }
+PaError fakeIsActive(PaStream*) { return fakeStream->activeResult; }
 PaError fakeStop(PaStream*) { fakeStream->events.push_back("stop"); return paNoError; }
 PaError fakeClose(PaStream*) { fakeStream->events.push_back("close"); return paNoError; }
 PaError fakeTerminate() { return paNoError; }
@@ -320,6 +323,7 @@ void SoundcoreTests::testAudioStreamFallbackAndRestart()
     engine.m_streamApi.open = &fakeOpen;
     engine.m_streamApi.start = &fakeStart;
     engine.m_streamApi.stop = &fakeStop;
+    engine.m_streamApi.isActive = &fakeIsActive;
     engine.m_streamApi.close = &fakeClose;
     engine.m_streamApi.terminate = &fakeTerminate;
     engine.m_initialized = true;
@@ -398,6 +402,66 @@ void SoundcoreTests::testAudioStreamFallbackAndRestart()
     fakeStream = nullptr;
 }
 
+void SoundcoreTests::testUnexpectedAudioStreamStop()
+{
+    FakeAudioStream backend;
+    fakeStream = &backend;
+    AudioEngine engine;
+    engine.m_streamApi.open = &fakeOpen;
+    engine.m_streamApi.start = &fakeStart;
+    engine.m_streamApi.stop = &fakeStop;
+    engine.m_streamApi.isActive = &fakeIsActive;
+    engine.m_streamApi.close = &fakeClose;
+    engine.m_streamApi.terminate = &fakeTerminate;
+    engine.m_initialized = true;
+    PaStreamParameters input{};
+    input.device = 2; input.channelCount = 2; input.sampleFormat = paFloat32;
+    PaStreamParameters output{};
+    output.device = 3; output.channelCount = 2; output.sampleFormat = paFloat32;
+    QVERIFY(engine.applyInputDevice(input, "fake-in"));
+    QVERIFY(engine.applyOutputDevice(output, "fake-out"));
+    QSignalSpy stopped(&engine, &AudioEngine::processingStopped);
+    QSignalSpy errors(&engine, &AudioEngine::errorOccurred);
+    QVERIFY(engine.startProcessing());
+    engine.checkStreamHealth();
+    QVERIFY(engine.isProcessing());
+    QCOMPARE(stopped.size(), 0);
+    QCOMPARE(errors.size(), 0);
+
+    // Timer polls an inactive backend even though no callback arrives.
+    backend.activeResult = 0;
+    QTRY_VERIFY_WITH_TIMEOUT(!engine.isProcessing(), 3000);
+    QCOMPARE(stopped.size(), 1);
+    QCOMPARE(errors.size(), 1);
+    QVERIFY(errors.last()[0].toString().contains("stopped unexpectedly"));
+    QCOMPARE(engine.activeInputChannels(), 0);
+    QCOMPARE(engine.activeOutputChannels(), 0);
+    QCOMPARE(engine.currentInputDeviceId(), QString("fake-in"));
+    QCOMPARE(engine.currentOutputDeviceId(), QString("fake-out"));
+    QCOMPARE(backend.events[backend.events.size() - 2], QString("stop"));
+    QCOMPARE(backend.events.back(), QString("close"));
+    engine.checkStreamHealth();
+    QCOMPARE(stopped.size(), 1);
+    QCOMPARE(errors.size(), 1);
+
+    // Restart is explicit; errors while querying stream state are also fatal.
+    backend.activeResult = 1;
+    QVERIFY(engine.startProcessing());
+    backend.activeResult = paInvalidDevice;
+    engine.checkStreamHealth();
+    QVERIFY(!engine.isProcessing());
+    QCOMPARE(stopped.size(), 2);
+    QCOMPARE(errors.size(), 2);
+    QVERIFY(errors.last()[0].toString().contains("status failed"));
+    backend.activeResult = 1;
+    QVERIFY(engine.startProcessing());
+    engine.stopProcessing();
+    QCOMPARE(stopped.size(), 3);
+    QCOMPARE(errors.size(), 2); // Intentional stops are not reported as failures.
+    engine.shutdown();
+    fakeStream = nullptr;
+}
+
 void SoundcoreTests::testTransportWhenAudioStreamStops()
 {
     FakeAudioStream backend;
@@ -406,6 +470,7 @@ void SoundcoreTests::testTransportWhenAudioStreamStops()
     engine.m_streamApi.open = &fakeOpen;
     engine.m_streamApi.start = &fakeStart;
     engine.m_streamApi.stop = &fakeStop;
+    engine.m_streamApi.isActive = &fakeIsActive;
     engine.m_streamApi.close = &fakeClose;
     engine.m_streamApi.terminate = &fakeTerminate;
     engine.m_initialized = true;
@@ -460,7 +525,9 @@ void SoundcoreTests::testTransportWhenAudioStreamStops()
     const auto captured = rec.getWaveformData(0, 0, 512);
     QVERIFY(!captured.isEmpty());
     const double position = rec.position();
-    engine.stopProcessing();
+    backend.activeResult = 0;
+    engine.checkStreamHealth(); // Device stream became inactive without a callback.
+    backend.activeResult = 1;
     QVERIFY(!rec.isRecording());
     QVERIFY(!rec.isPlaying());
     QCOMPARE(rec.getWaveformData(0, 0, 512), captured);
@@ -479,7 +546,9 @@ void SoundcoreTests::testTransportWhenAudioStreamStops()
     QVERIFY(dj.startRecording(mix));
     dj.renderFrames(out.data(), 512, 2, 48000);
     const double djPos = dj.position(1);
-    engine.stopProcessing();
+    backend.activeResult = 0;
+    engine.checkStreamHealth();
+    backend.activeResult = 1;
     QVERIFY(!dj.isPlaying(1));
     QVERIFY(!dj.isRecording());
     QCOMPARE(dj.position(1), djPos);

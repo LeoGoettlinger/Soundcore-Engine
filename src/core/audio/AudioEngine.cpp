@@ -4,6 +4,7 @@
 #include "SampleRateConverter.h"
 #include <QDebug>
 #include <QMetaObject>
+#include <QTimer>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -41,6 +42,9 @@ AudioEngine::AudioEngine() : pimpl(std::make_unique<Impl>())
 {
     m_inputParams.device = paNoDevice;
     m_outputParams.device = paNoDevice;
+    m_healthTimer = new QTimer(this);
+    m_healthTimer->setInterval(500);
+    connect(m_healthTimer, &QTimer::timeout, this, &AudioEngine::checkStreamHealth);
 }
 
 AudioEngine::~AudioEngine()
@@ -414,6 +418,7 @@ bool AudioEngine::startProcessing()
         return false;
     }
     pimpl->running.store(true);
+    m_healthTimer->start();
     if (fallback)
         emit errorOccurred(tr("Audio input is unavailable; running output-only. Check the selected devices and sample rate."));
     return true;
@@ -422,6 +427,7 @@ bool AudioEngine::startProcessing()
 void AudioEngine::stopProcessing()
 {
     if (!pimpl->running.load()) return;
+    m_healthTimer->stop();
     pimpl->running.store(false);
     if (m_stream) {
         m_streamApi.stop(m_stream);
@@ -431,6 +437,20 @@ void AudioEngine::stopProcessing()
     m_activeInputChannels.store(0);
     m_activeOutputChannels.store(0);
     emit processingStopped();
+}
+
+void AudioEngine::checkStreamHealth()
+{
+    if (!pimpl->running.load() || !m_stream) return;
+    const PaError active = m_streamApi.isActive(m_stream);
+    if (active == 1) return;
+    const QString detail = active < 0 ? QString::fromUtf8(Pa_GetErrorText(active)) : QString();
+    // Stop/close on the control thread and notify transports before reporting
+    // the error, so an interruption message cannot hide the underlying cause.
+    stopProcessing();
+    emit errorOccurred(detail.isEmpty()
+        ? tr("Audio stream stopped unexpectedly. Check the device and restart audio.")
+        : tr("Audio stream status failed: %1. Check the device and restart audio.").arg(detail));
 }
 
 bool AudioEngine::isProcessing() const

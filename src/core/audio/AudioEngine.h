@@ -12,6 +12,7 @@
 
 class AudioDevice;
 class RingBuffer;
+class QTimer;
 
 class AudioEngine : public QObject
 {
@@ -64,7 +65,7 @@ public:
     int registerAudioCallback(AudioCallback cb);
     void unregisterAudioCallback(int callbackId);
 
-    // Processing
+    // Processing (start, stop and configuration run on the owning thread).
     bool startProcessing();
     void stopProcessing();
     bool isProcessing() const;
@@ -112,10 +113,12 @@ private:
         decltype(&Pa_OpenStream) open = &Pa_OpenStream;
         decltype(&Pa_StartStream) start = &Pa_StartStream;
         decltype(&Pa_StopStream) stop = &Pa_StopStream;
+        decltype(&Pa_IsStreamActive) isActive = &Pa_IsStreamActive;
         decltype(&Pa_CloseStream) close = &Pa_CloseStream;
         decltype(&Pa_Terminate) terminate = &Pa_Terminate;
     };
     StreamApi m_streamApi;
+    QTimer* m_healthTimer = nullptr;
     bool m_initialized = false;
     std::atomic<int> m_activeInputChannels{0};
     std::atomic<int> m_activeOutputChannels{0};
@@ -140,6 +143,7 @@ private:
                           const PaStreamCallbackTimeInfo* timeInfo,
                           PaStreamCallbackFlags statusFlags,
                           void* userData);
+    void checkStreamHealth();
     void processAudio(const float* input, float* output, unsigned long frames);
     void processAudioBlock(const float* input, int inChannels, float* output, int outChannels,
                            unsigned long frames);
