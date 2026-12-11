@@ -108,6 +108,7 @@ private slots:
     void testAudioStreamFallbackAndRestart();
     void testUnexpectedAudioStreamStop();
     void testAudioTestToneSafety();
+    void testAudioMetersAfterStreamTransitions();
     void testTransportWhenAudioStreamStops();
     void testAudioEncodeDecodeRoundTrip();
     void testDecoderErrorsAndResampling();
@@ -572,6 +573,94 @@ void SoundcoreTests::testAudioTestToneSafety()
     QVERIFY(status);
     QVERIFY(QMetaObject::invokeMethod(&dialog, "onTestAudio"));
     QVERIFY(status->text().contains("no active audio output"));
+}
+
+void SoundcoreTests::testAudioMetersAfterStreamTransitions()
+{
+    FakeAudioStream backend;
+    fakeStream = &backend;
+    AudioEngine engine;
+    engine.m_streamApi.open = &fakeOpen;
+    engine.m_streamApi.start = &fakeStart;
+    engine.m_streamApi.stop = &fakeStop;
+    engine.m_streamApi.isActive = &fakeIsActive;
+    engine.m_streamApi.close = &fakeClose;
+    engine.m_streamApi.terminate = &fakeTerminate;
+    engine.m_initialized = true;
+    PaStreamParameters output{};
+    output.device = 3; output.channelCount = 2; output.sampleFormat = paFloat32;
+    QVERIFY(engine.applyOutputDevice(output, "fake-out"));
+    QVERIFY(engine.startProcessing());
+    const int callback = engine.registerAudioCallback([](const float*, int, float* out, int channels, int frames, double) {
+        if (out) std::fill(out, out + channels * frames, 0.5f);
+    });
+    std::vector<float> out(512 * 2);
+    engine.processAudioBlock(nullptr, 0, out.data(), 2, 512);
+    QVERIFY(engine.outputRmsLeft() > 0.4f);
+    QVERIFY(engine.outputRmsRight() > 0.4f);
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString track = dir.filePath("track.wav");
+    QVERIFY(AudioEncoder::encodeBuffer(track, "WAV", makeSineStereo(48000, 0.2, 440), 48000, 2, 16));
+    MixxxIntegration dj;
+    QVERIFY(dj.initialize());
+    QVERIFY(dj.loadTrack(1, track));
+    DjModeWidget widget(&dj);
+    widget.setAudioEngine(&engine);
+    auto* left = widget.findChild<QProgressBar*>("djMasterMeterLeft");
+    auto* right = widget.findChild<QProgressBar*>("djMasterMeterRight");
+    QVERIFY(left && right);
+    dj.play(1);
+    dj.renderFrames(out.data(), 512, 2, 48000);
+    QVERIFY(dj.masterLevelLeft() > 0.01f);
+    QTRY_VERIFY_WITH_TIMEOUT(left->value() > 0 && right->value() > 0, 2000);
+    engine.setMode(AudioEngine::Mode::Recording);
+    QCOMPARE(dj.masterLevelLeft(), 0.0f);
+    QCOMPARE(dj.masterLevelRight(), 0.0f);
+    QCOMPARE(left->value(), 0);
+    QCOMPARE(right->value(), 0);
+    // Even a delayed or in-flight meter update must not light the DJ meters
+    // while recording mode owns the output.
+    emit dj.masterLevelsChanged(0.7f, 0.7f);
+    QCOMPARE(left->value(), 0);
+    QCOMPARE(right->value(), 0);
+    engine.setMode(AudioEngine::Mode::DJ);
+    dj.renderFrames(out.data(), 512, 2, 48000);
+    QTRY_VERIFY_WITH_TIMEOUT(left->value() > 0, 2000);
+    engine.stopProcessing();
+    QCOMPARE(engine.outputRmsLeft(), 0.0f);
+    QCOMPARE(engine.outputRmsRight(), 0.0f);
+    QCOMPARE(dj.masterLevelLeft(), 0.0f);
+    QCOMPARE(dj.masterLevelRight(), 0.0f);
+    QCOMPARE(left->value(), 0);
+    QCOMPARE(right->value(), 0);
+    QTest::qWait(100); // The DJ UI timer must not restore the old reading.
+    QCOMPARE(left->value(), 0);
+    QCOMPARE(right->value(), 0);
+    engine.unregisterAudioCallback(callback);
+    dj.shutdown();
+    engine.shutdown();
+    fakeStream = nullptr;
+
+    // Input-only capture must not keep emitting a previous output reading.
+    AudacityIntegration rec;
+    QVERIFY(rec.initialize());
+    QVERIFY(rec.createProject(48000, 2));
+    QSignalSpy levels(&rec, &AudacityIntegration::masterLevelsChanged);
+    std::vector<float> input(256 * 2, 0.5f), mix(256 * 2, 0.0f);
+    QVERIFY(rec.startRecording());
+    rec.processAudio(input.data(), 2, mix.data(), 2, 256, 48000);
+    QTRY_VERIFY_WITH_TIMEOUT(!levels.isEmpty(), 2000);
+    QVERIFY(levels.last()[0].toFloat() > 0.1f);
+    rec.pause();
+    QVERIFY(rec.startRecording());
+    levels.clear();
+    rec.processAudio(input.data(), 2, nullptr, 0, 256, 48000);
+    QTRY_VERIFY_WITH_TIMEOUT(!levels.isEmpty(), 2000);
+    QCOMPARE(levels.last()[0].toFloat(), 0.0f);
+    QCOMPARE(levels.last()[1].toFloat(), 0.0f);
+    rec.shutdown();
 }
 
 void SoundcoreTests::testTransportWhenAudioStreamStops()

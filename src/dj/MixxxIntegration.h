@@ -68,6 +68,8 @@ public:
     // Master output
     void setMasterVolume(float volume);
     float masterVolume() const;
+    // Clear stale readings after a stream interruption or mode switch.
+    void clearMasterLevels();
     float masterLevelLeft() const;
     float masterLevelRight() const;
 

@@ -42,6 +42,10 @@ DjModeWidget::DjModeWidget(MixxxIntegration* mixxx, QWidget* parent)
             }
         });
         connect(m_mixxx, &MixxxIntegration::masterLevelsChanged, this, [this](float l, float r) {
+            // The DJ UI timer still runs when another mode owns the stream.
+            if (m_audioEngine && (!m_audioEngine->isProcessing() || m_audioEngine->activeOutputChannels() <= 0 ||
+                                  m_audioEngine->getMode() != AudioEngine::Mode::DJ))
+                l = r = 0.0f;
             if (m_masterMeterL) m_masterMeterL->setValue(qBound(0, static_cast<int>(l * 100.0f), 100));
             if (m_masterMeterR) m_masterMeterR->setValue(qBound(0, static_cast<int>(r * 100.0f), 100));
         });
@@ -71,10 +75,12 @@ DjModeWidget::~DjModeWidget() = default;
 void DjModeWidget::setAudioEngine(class AudioEngine* engine)
 {
     QObject::disconnect(m_streamStopConnection);
+    QObject::disconnect(m_modeChangeConnection);
     m_audioEngine = engine;
     if (engine) {
         m_streamStopConnection = connect(engine, &AudioEngine::processingStopped, this, [this]() {
             if (!m_mixxx) return;
+            m_mixxx->clearMasterLevels();
             const bool recording = m_mixxx->isRecording();
             bool playing = false;
             for (int deck = 1; deck <= 4; ++deck) playing |= m_mixxx->isPlaying(deck);
@@ -90,6 +96,12 @@ void DjModeWidget::setAudioEngine(class AudioEngine* engine)
             pauseAll();
             m_mixxx->stopRecording();
         });
+        m_modeChangeConnection = connect(engine, &AudioEngine::modeChanged, this, [this](AudioEngine::Mode) {
+            if (m_mixxx) m_mixxx->clearMasterLevels();
+        });
+        if (!engine->isProcessing() || engine->activeOutputChannels() <= 0 || engine->getMode() != AudioEngine::Mode::DJ) {
+            if (m_mixxx) m_mixxx->clearMasterLevels();
+        }
     }
     if (m_mainWaveform) m_mainWaveform->setAudioEngine(engine);
     for (int i = 0; i < 4; ++i) {
@@ -278,12 +290,14 @@ void DjModeWidget::setupTransportControls()
     auto* meterLayout = new QVBoxLayout();
     meterLayout->addWidget(new QLabel(tr("MASTER OUT"), this), 0, Qt::AlignHCenter);
     m_masterMeterL = new QProgressBar(this);
+    m_masterMeterL->setObjectName("djMasterMeterLeft");
     m_masterMeterL->setRange(0, 100);
     m_masterMeterL->setValue(0);
     m_masterMeterL->setTextVisible(false);
     m_masterMeterL->setFixedSize(160, 10);
     m_masterMeterL->setStyleSheet("QProgressBar { border: 1px solid #333; background: #111; } QProgressBar::chunk { background: #00cc44; }");
     m_masterMeterR = new QProgressBar(this);
+    m_masterMeterR->setObjectName("djMasterMeterRight");
     m_masterMeterR->setRange(0, 100);
     m_masterMeterR->setValue(0);
     m_masterMeterR->setTextVisible(false);

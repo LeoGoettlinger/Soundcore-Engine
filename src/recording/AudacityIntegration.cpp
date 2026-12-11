@@ -1769,7 +1769,11 @@ void AudacityIntegration::processAudio(const float* input, int inChannels, float
 
         pimpl->masterL.store(static_cast<float>(std::sqrt(sumL / frames)), std::memory_order_relaxed);
         pimpl->masterR.store(static_cast<float>(std::sqrt(sumR / frames)), std::memory_order_relaxed);
-
+    } else {
+        // Input-only streams cannot produce a master output level. Do not
+        // re-emit readings left by an earlier output-capable stream.
+        pimpl->masterL.store(0.0f, std::memory_order_relaxed);
+        pimpl->masterR.store(0.0f, std::memory_order_relaxed);
     }
 
     if (pimpl->recording) {

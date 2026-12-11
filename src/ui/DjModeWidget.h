@@ -59,6 +59,7 @@ private:
     MixxxIntegration* m_mixxx = nullptr;
     class AudioEngine* m_audioEngine = nullptr;
     QMetaObject::Connection m_streamStopConnection;
+    QMetaObject::Connection m_modeChangeConnection;
 
     QWidget* m_deckArea = nullptr;
     QWidget* m_mixerArea = nullptr;

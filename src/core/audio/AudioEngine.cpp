@@ -442,6 +442,8 @@ bool AudioEngine::closeProcessingStream()
     }
     m_activeInputChannels.store(0);
     m_activeOutputChannels.store(0);
+    pimpl->rmsLeft.store(0.0f, std::memory_order_relaxed);
+    pimpl->rmsRight.store(0.0f, std::memory_order_relaxed);
     // Pa_StopStream/CloseStream have returned; no callback may still access
     // the active tone state. Do not replay a stale tone after a restart.
     pimpl->testToneRequest.store(0, std::memory_order_relaxed);

@@ -812,6 +812,13 @@ float MixxxIntegration::masterVolume() const
     return pimpl->masterVolume;
 }
 
+void MixxxIntegration::clearMasterLevels()
+{
+    pimpl->levelL.store(0.0f, std::memory_order_relaxed);
+    pimpl->levelR.store(0.0f, std::memory_order_relaxed);
+    emit masterLevelsChanged(0.0f, 0.0f);
+}
+
 float MixxxIntegration::masterLevelLeft() const
 {
     return pimpl->levelL.load(std::memory_order_relaxed);
