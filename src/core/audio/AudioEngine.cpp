@@ -424,9 +424,9 @@ bool AudioEngine::startProcessing()
     return true;
 }
 
-void AudioEngine::stopProcessing()
+bool AudioEngine::closeProcessingStream()
 {
-    if (!pimpl->running.load()) return;
+    if (!pimpl->running.load()) return false;
     m_healthTimer->stop();
     pimpl->running.store(false);
     if (m_stream) {
@@ -436,7 +436,12 @@ void AudioEngine::stopProcessing()
     }
     m_activeInputChannels.store(0);
     m_activeOutputChannels.store(0);
-    emit processingStopped();
+    return true;
+}
+
+void AudioEngine::stopProcessing()
+{
+    if (closeProcessingStream()) emit processingStopped();
 }
 
 void AudioEngine::checkStreamHealth()
@@ -445,12 +450,16 @@ void AudioEngine::checkStreamHealth()
     const PaError active = m_streamApi.isActive(m_stream);
     if (active == 1) return;
     const QString detail = active < 0 ? QString::fromUtf8(Pa_GetErrorText(active)) : QString();
-    // Stop/close on the control thread and notify transports before reporting
-    // the error, so an interruption message cannot hide the underlying cause.
-    stopProcessing();
+    // Close first so error handlers see the actual stream state. Announce the
+    // stream failure before notifying transports: an encoder finalization
+    // error raised during processingStopped must not be overwritten by it.
+    if (!closeProcessingStream()) return;
     emit errorOccurred(detail.isEmpty()
         ? tr("Audio stream stopped unexpectedly. Check the device and restart audio.")
         : tr("Audio stream status failed: %1. Check the device and restart audio.").arg(detail));
+    // This refers to the stream just closed, even if an error handler has
+    // already started another one; the interrupted transport must still pause.
+    emit processingStopped();
 }
 
 bool AudioEngine::isProcessing() const

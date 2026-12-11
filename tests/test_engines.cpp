@@ -422,6 +422,10 @@ void SoundcoreTests::testUnexpectedAudioStreamStop()
     QVERIFY(engine.applyOutputDevice(output, "fake-out"));
     QSignalSpy stopped(&engine, &AudioEngine::processingStopped);
     QSignalSpy errors(&engine, &AudioEngine::errorOccurred);
+    bool errorSawStoppedStream = false;
+    connect(&engine, &AudioEngine::errorOccurred, &engine, [&](const QString&) {
+        errorSawStoppedStream = !engine.isProcessing() && engine.activeOutputChannels() == 0;
+    });
     QVERIFY(engine.startProcessing());
     engine.checkStreamHealth();
     QVERIFY(engine.isProcessing());
@@ -433,6 +437,7 @@ void SoundcoreTests::testUnexpectedAudioStreamStop()
     QTRY_VERIFY_WITH_TIMEOUT(!engine.isProcessing(), 3000);
     QCOMPARE(stopped.size(), 1);
     QCOMPARE(errors.size(), 1);
+    QVERIFY(errorSawStoppedStream);
     QVERIFY(errors.last()[0].toString().contains("stopped unexpectedly"));
     QCOMPARE(engine.activeInputChannels(), 0);
     QCOMPARE(engine.activeOutputChannels(), 0);
@@ -458,6 +463,24 @@ void SoundcoreTests::testUnexpectedAudioStreamStop()
     engine.stopProcessing();
     QCOMPARE(stopped.size(), 3);
     QCOMPARE(errors.size(), 2); // Intentional stops are not reported as failures.
+
+    // A direct error listener may restart audio. It must not be closed by the
+    // cleanup for the failed stream, although the interruption is still signaled.
+    QVERIFY(engine.startProcessing());
+    bool restarted = false;
+    const auto restartOnError = connect(&engine, &AudioEngine::errorOccurred, &engine, [&](const QString&) {
+        backend.activeResult = 1;
+        restarted = engine.startProcessing();
+    });
+    backend.activeResult = 0;
+    engine.checkStreamHealth();
+    QVERIFY(restarted);
+    QVERIFY(engine.isProcessing());
+    QCOMPARE(stopped.size(), 4);
+    QCOMPARE(errors.size(), 3);
+    QObject::disconnect(restartOnError);
+    engine.stopProcessing();
+    QCOMPARE(stopped.size(), 5);
     engine.shutdown();
     fakeStream = nullptr;
 }
@@ -567,12 +590,24 @@ void SoundcoreTests::testTransportWhenAudioStreamStops()
     // generic interruption notice, as real encoder close failures do.
     QVERIFY(engine.startProcessing());
     QVERIFY(dj.startRecording(dir.filePath("error-simulation.wav")));
+    QString displayedStatus;
+    auto audioStatus = connect(&engine, &AudioEngine::errorOccurred, &engine, [&](const QString& text) {
+        displayedStatus = text;
+    });
+    auto transportStatus = connect(&djUi, &DjModeWidget::statusMessage, &djUi, [&](const QString& text) {
+        displayedStatus = text;
+    });
     auto failOnStop = connect(&dj, &MixxxIntegration::recordingStopped, &dj, [&]() {
         emit dj.errorOccurred("simulated mix finalization failure");
     });
-    engine.stopProcessing();
+    backend.activeResult = 0;
+    engine.checkStreamHealth();
+    backend.activeResult = 1;
     QVERIFY(djStatus.last()[0].toString().contains("simulated mix finalization failure"));
+    QVERIFY(displayedStatus.contains("simulated mix finalization failure"));
     QObject::disconnect(failOnStop);
+    QObject::disconnect(audioStatus);
+    QObject::disconnect(transportStatus);
 
     QVERIFY(engine.startProcessing());
     recUi.toggleRecord();
