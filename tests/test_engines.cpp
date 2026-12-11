@@ -8,6 +8,8 @@
 #include <QTableView>
 #include <QMessageBox>
 #include <QFileDialog>
+#include <QProcess>
+#include <QProcessEnvironment>
 #include <QAbstractButton>
 #include <QMouseEvent>
 #include <cmath>
@@ -21,6 +23,10 @@
 #include <thread>
 #include <atomic>
 #include <stdexcept>
+#ifdef Q_OS_UNIX
+#include <sys/resource.h>
+#include <csignal>
+#endif
 #include <QElapsedTimer>
 
 #include "core/audio/AudioEngine.h"
@@ -103,6 +109,7 @@ private slots:
     void testAudioEncodeDecodeRoundTrip();
     void testDecoderErrorsAndResampling();
     void testAudioEncoderFinalization();
+    void testAtomicExportFailure();
     void testMixxxDjEngine();
     void testDjTransportAndUi();
     void testDjActiveDeckOverview();
@@ -913,6 +920,69 @@ void SoundcoreTests::testAudioEncoderFinalization()
         dj.shutdown();
     }
 #endif
+}
+
+void SoundcoreTests::testAtomicExportFailure()
+{
+#ifdef Q_OS_UNIX
+    if (qEnvironmentVariableIsSet("SOUNDCORE_ATOMIC_EXPORT_CHILD")) {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath("existing.wav");
+        QFile existing(path);
+        QVERIFY(existing.open(QIODevice::WriteOnly));
+        QCOMPARE(existing.write("original audio"), qint64(14));
+        existing.close();
+        struct rlimit limit{};
+        QVERIFY(getrlimit(RLIMIT_FSIZE, &limit) == 0);
+        if (limit.rlim_max != RLIM_INFINITY && limit.rlim_max < 4096)
+            QSKIP("File size limit too small for this test");
+        limit.rlim_cur = 4096;
+        std::signal(SIGXFSZ, SIG_IGN);
+        QVERIFY(setrlimit(RLIMIT_FSIZE, &limit) == 0);
+        QString error;
+        const auto large = makeSineStereo(48000, 0.25, 440);
+        QVERIFY(!AudioEncoder::encodeBuffer(path, "WAV", large, 48000, 2, 16, &error));
+        QVERIFY(!error.isEmpty());
+        QVERIFY(existing.open(QIODevice::ReadOnly));
+        QCOMPARE(existing.readAll(), QByteArray("original audio"));
+        existing.close();
+        const auto hidden = QDir(dir.path()).entryList({".soundcore-export-*"}, QDir::Files | QDir::Hidden);
+        QVERIFY(hidden.isEmpty());
+        return;
+    }
+    // A child process isolates the file-size limit and SIGXFSZ handling from
+    // the rest of the test suite. The encoder must fail after output begins.
+    QProcess child;
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert("SOUNDCORE_ATOMIC_EXPORT_CHILD", "1");
+    child.setProcessEnvironment(env);
+    child.start(QCoreApplication::applicationFilePath(), {"testAtomicExportFailure"});
+    QVERIFY(child.waitForStarted(10000));
+    QVERIFY(child.waitForFinished(30000));
+    const QByteArray log = child.readAllStandardOutput() + child.readAllStandardError();
+    QVERIFY2(child.exitStatus() == QProcess::NormalExit, log.constData());
+    QVERIFY2(child.exitCode() == 0, log.constData());
+#endif
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath("mix.wav");
+    QFile target(path);
+    QVERIFY(target.open(QIODevice::WriteOnly));
+    QCOMPARE(target.write("old"), qint64(3));
+    target.close();
+    QString error;
+    const auto signal = makeSineStereo(48000, 0.05, 330);
+    // An empty format still resolves using the destination extension, not the
+    // suffixless staging file.
+    QVERIFY2(AudioEncoder::encodeBuffer(path, "", signal, 48000, 2, 16, &error), qPrintable(error));
+    QVERIFY(error.isEmpty());
+    const auto decoded = AudioDecoder::decodeFile(path, 48000, 2);
+    QVERIFY(decoded.valid);
+    QCOMPARE(decoded.samples.size(), signal.size());
+    QVERIFY(!AudioEncoder::encodeBuffer(dir.path(), "WAV", signal, 48000, 2, 16, &error));
+    QVERIFY(!error.isEmpty());
+    QVERIFY(QDir(dir.path()).entryList({".soundcore-export-*"}, QDir::Files | QDir::Hidden).isEmpty());
 }
 
 void SoundcoreTests::testMixxxDjEngine()

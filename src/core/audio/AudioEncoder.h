@@ -18,7 +18,8 @@ public:
     bool isOpen() const { return m_isOpen; }
     QString lastError() const { return m_lastError; }
 
-    // One-shot helper
+    // One-shot export stages and atomically publishes a completed file.
+    // Streaming open/writeFrames/close does not provide this guarantee.
     static bool encodeBuffer(const QString& filePath,
                              const QString& format,
                              const std::vector<float>& interleavedSamples,

@@ -1,5 +1,9 @@
 #include "AudioEncoder.h"
 #include <QFileInfo>
+#include <QDir>
+#include <QFile>
+#include <QSaveFile>
+#include <QTemporaryFile>
 #include <QDebug>
 #include <algorithm>
 
@@ -377,27 +381,64 @@ bool AudioEncoder::encodeBuffer(const QString& filePath,
                                 int bitDepth,
                                 QString* errorOut)
 {
-    if (channels <= 0 || sampleRate <= 0 || interleavedSamples.size() % static_cast<size_t>(channels) != 0) {
-        if (errorOut) *errorOut = "Invalid sample rate, channel count, or interleaved sample buffer";
+    auto fail = [errorOut](const QString& message) {
+        if (errorOut) *errorOut = message;
         return false;
-    }
+    };
+    if (filePath.isEmpty() || channels <= 0 || sampleRate <= 0 ||
+        interleavedSamples.size() % static_cast<size_t>(channels) != 0)
+        return fail("Invalid output path, sample rate, channel count, or interleaved sample buffer");
+
+    const QFileInfo destination(filePath);
+    // Never replace devices, directories or dangling links with a regular file.
+    if ((destination.exists() || destination.isSymLink()) && !destination.isFile())
+        return fail("Export destination is not a regular file");
+
+    // Encode into a unique file in the destination directory. QSaveFile then
+    // publishes only a fully finalized copy; direct-write fallback stays off.
+    QTemporaryFile stage(QDir(destination.absolutePath()).filePath(".soundcore-export-XXXXXX"));
+    if (!stage.open()) return fail(QString("Could not create temporary export: %1").arg(stage.errorString()));
+    const QString stagePath = stage.fileName();
+    stage.close();
+    QString outputFormat = format;
+    if (outputFormat.trimmed().isEmpty()) outputFormat = destination.suffix();
+    if (outputFormat.isEmpty()) outputFormat = "WAV";
     AudioEncoder enc;
-    if (!enc.open(filePath, format, sampleRate, channels, bitDepth)) {
-        if (errorOut) *errorOut = enc.lastError();
-        return false;
-    }
+    if (!enc.open(stagePath, outputFormat, sampleRate, channels, bitDepth))
+        return fail(enc.lastError());
+
     const size_t totalFrames = interleavedSamples.size() / static_cast<size_t>(channels);
     for (size_t offset = 0; offset < totalFrames;) {
         const int count = static_cast<int>(std::min<size_t>(65536, totalFrames - offset));
         if (!enc.writeFrames(interleavedSamples.data() + offset * channels, count)) {
             enc.close();
-            if (errorOut) *errorOut = enc.lastError();
-            return false;
+            return fail(enc.lastError());
         }
         offset += static_cast<size_t>(count);
     }
-    const bool ok = enc.close();
-    if (!ok && errorOut) *errorOut = enc.lastError();
-    if (ok && errorOut) errorOut->clear();
-    return ok;
+    if (!enc.close()) return fail(enc.lastError());
+
+    QFile completed(stagePath);
+    if (!completed.open(QIODevice::ReadOnly))
+        return fail(QString("Could not read temporary export: %1").arg(completed.errorString()));
+    QSaveFile target(filePath);
+    target.setDirectWriteFallback(false);
+    if (!target.open(QIODevice::WriteOnly))
+        return fail(QString("Could not create export destination: %1").arg(target.errorString()));
+    char buffer[65536];
+    while (true) {
+        const qint64 count = completed.read(buffer, sizeof(buffer));
+        if (count < 0) {
+            target.cancelWriting();
+            return fail(QString("Could not read temporary export: %1").arg(completed.errorString()));
+        }
+        if (count == 0) break;
+        if (target.write(buffer, count) != count) {
+            target.cancelWriting();
+            return fail(QString("Could not write export destination: %1").arg(target.errorString()));
+        }
+    }
+    if (!target.commit()) return fail(QString("Could not finalize export: %1").arg(target.errorString()));
+    if (errorOut) errorOut->clear();
+    return true;
 }
