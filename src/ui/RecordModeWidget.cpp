@@ -65,10 +65,14 @@ RecordModeWidget::RecordModeWidget(AudacityIntegration* audacity, QWidget* paren
             }
         });
         connect(m_audacity, &AudacityIntegration::masterLevelsChanged, this, [this](float l, float r) {
+            if (m_audioEngine && (!m_audioEngine->isProcessing() || m_audioEngine->getMode() != AudioEngine::Mode::Recording))
+                l = r = 0.0f;
             if (m_masterMeterL) m_masterMeterL->setValue(qBound(0, static_cast<int>(l * 100.0f), 100));
             if (m_masterMeterR) m_masterMeterR->setValue(qBound(0, static_cast<int>(r * 100.0f), 100));
         });
         connect(m_audacity, &AudacityIntegration::levelMeterUpdate, this, [this](int track, float level) {
+            if (m_audioEngine && (!m_audioEngine->isProcessing() || m_audioEngine->getMode() != AudioEngine::Mode::Recording))
+                level = 0.0f;
             if (track >= 0 && track < m_trackMeters.size()) {
                 m_trackMeters[track]->setValue(qBound(0, static_cast<int>(level * 100.0f), 100));
             }
@@ -124,15 +128,21 @@ RecordModeWidget::~RecordModeWidget() = default;
 void RecordModeWidget::setAudioEngine(class AudioEngine* engine)
 {
     QObject::disconnect(m_streamStopConnection);
+    QObject::disconnect(m_modeChangeConnection);
     m_audioEngine = engine;
     if (m_mainWaveform) m_mainWaveform->setAudioEngine(engine);
     if (engine) {
         m_streamStopConnection = connect(engine, &AudioEngine::processingStopped, this, [this]() {
-            if (!m_audacity || (!m_audacity->isRecording() && !m_audacity->isPlaying())) return;
+            if (!m_audacity) return;
+            m_audacity->clearLiveMonitorMeters();
+            if (!m_audacity->isRecording() && !m_audacity->isPlaying()) return;
             const bool recording = m_audacity->isRecording();
             m_audacity->pause(); // Preserve the playhead and captured samples.
             emit statusMessage(recording ? tr("Recording paused because the audio stream stopped.")
                                          : tr("Playback paused because the audio stream stopped."));
+        });
+        m_modeChangeConnection = connect(engine, &AudioEngine::modeChanged, this, [this](AudioEngine::Mode mode) {
+            if (mode != AudioEngine::Mode::Recording && m_audacity) m_audacity->clearLiveMonitorMeters();
         });
     }
 }
@@ -349,6 +359,7 @@ void RecordModeWidget::setupMixer()
         vLayout->addWidget(fader, 1, Qt::AlignHCenter);
 
         QProgressBar* meter = new QProgressBar();
+        meter->setObjectName(QString("recordTrackMeter%1").arg(i));
         meter->setRange(0, 100);
         meter->setValue(0);
         meter->setTextVisible(false);
@@ -393,6 +404,7 @@ void RecordModeWidget::setupMixer()
 
         QComboBox* monitorCombo = new QComboBox();
         monitorCombo->addItems({"Off", "Auto", "On"});
+        monitorCombo->setToolTip(tr("On routes live input to the master even when stopped. Use headphones to avoid feedback."));
         monitorCombo->setCurrentIndex(1);
         connect(monitorCombo, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, i](int mode) {
             onMonitorModeChanged(i, mode);
@@ -436,6 +448,7 @@ void RecordModeWidget::setupMixer()
     masterLayout->addWidget(m_masterFader, 1, Qt::AlignHCenter);
 
     m_masterMeterL = new QProgressBar();
+    m_masterMeterL->setObjectName("recordMasterMeterLeft");
     m_masterMeterL->setRange(0, 100);
     m_masterMeterL->setValue(0);
     m_masterMeterL->setTextVisible(false);
@@ -445,6 +458,7 @@ void RecordModeWidget::setupMixer()
     masterLayout->addWidget(m_masterMeterL);
 
     m_masterMeterR = new QProgressBar();
+    m_masterMeterR->setObjectName("recordMasterMeterRight");
     m_masterMeterR->setRange(0, 100);
     m_masterMeterR->setValue(0);
     m_masterMeterR->setTextVisible(false);
@@ -748,7 +762,8 @@ void RecordModeWidget::updateLevelMeters()
 {
     if (!m_audacity) return;
     for (int i = 0; i < m_trackMeters.size(); ++i) {
-        float lvl = m_audacity->trackLevel(i);
+        float lvl = m_audioEngine && (!m_audioEngine->isProcessing() || m_audioEngine->getMode() != AudioEngine::Mode::Recording)
+                        ? 0.0f : m_audacity->trackLevel(i);
         m_trackMeters[i]->setValue(qBound(0, static_cast<int>(lvl * 100.0f), 100));
     }
 }

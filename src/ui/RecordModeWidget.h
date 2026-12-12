@@ -70,6 +70,7 @@ private:
     AudacityIntegration* m_audacity = nullptr;
     class AudioEngine* m_audioEngine = nullptr;
     QMetaObject::Connection m_streamStopConnection;
+    QMetaObject::Connection m_modeChangeConnection;
 
     QWidget* m_timelineArea = nullptr;
     WaveformWidget* m_mainWaveform = nullptr;

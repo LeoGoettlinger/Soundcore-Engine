@@ -57,7 +57,9 @@ public:
     bool isTrackMuted(int trackIndex) const;
     void setTrackSolo(int trackIndex, bool solo);
     bool isTrackSolo(int trackIndex) const;
-    void setTrackMonitor(int trackIndex, int mode); // 0=Off, 1=Auto, 2=On
+    // Off: no input; Auto: armed inputs during transport when not playing a
+    // clip; On: live input even while stopped and alongside playback.
+    void setTrackMonitor(int trackIndex, int mode);
     int trackMonitor(int trackIndex) const;
     void setTrackVolume(int trackIndex, float volume); // 0.0 - 2.0
     float trackVolume(int trackIndex) const;
@@ -101,6 +103,9 @@ public:
     // Mixcast 4 specific
     void setupMixcastRecording(); // Creates 14 tracks with correct input mapping
 
+    // Called after a stream/mode interruption to clear live-monitor meters.
+    void clearLiveMonitorMeters();
+
     // Real-time DSP callback (also public for unit tests)
     void processAudio(const float* input, int inChannels, float* output, int outChannels, int frames, double sampleRate);
 
@@ -126,6 +131,8 @@ signals:
     void errorOccurred(const QString& message);
 
 private:
+    void processAudioInternal(const float* input, int inChannels, float* output, int outChannels,
+                              int frames, double sampleRate, bool checkMode);
     bool applyEffectInternal(int trackIndex, bool selection, const QString& effectName,
                              const QMap<QString, QVariant>& parameters);
     struct Impl;

@@ -232,6 +232,7 @@ struct AudacityIntegration::Impl {
 
     bool recording = false;
     bool playing = false;
+    bool monitoring = false;
     quint64 transportVersion = 0;
     size_t playheadFrame = 0;
     double projectDuration = 0.0;
@@ -385,20 +386,19 @@ bool AudacityIntegration::initialize()
 
     pimpl->audioCallbackId = AudioEngine::instance().registerAudioCallback(
         [this](const float* input, int inCh, float* output, int outCh, int frames, double sr) {
-            if (AudioEngine::instance().getMode() != AudioEngine::Mode::Recording)
-                return;
-            processAudio(input, inCh, output, outCh, frames, sr);
+            processAudioInternal(input, inCh, output, outCh, frames, sr, true);
         });
 
     pimpl->uiTimer = new QTimer(this);
     pimpl->uiTimer->setInterval(40); // 25Hz
-    connect(pimpl->uiTimer, &QTimer::timeout, this, [this]() {
+    connect(pimpl->uiTimer, &QTimer::timeout, this, [this, previouslyActive = false]() mutable {
         double normPos = 0.0;
-        bool active = false;
+        bool active = false, transportActive = false;
         QVector<float> levels;
         {
             QMutexLocker locker(&pimpl->mutex);
-            active = pimpl->playing || pimpl->recording;
+            transportActive = pimpl->playing || pimpl->recording;
+            active = transportActive || pimpl->monitoring;
             if (pimpl->projectDuration > 0.0) {
                 normPos = std::clamp((static_cast<double>(pimpl->playheadFrame) / pimpl->sampleRate) / pimpl->projectDuration, 0.0, 1.0);
             }
@@ -408,14 +408,13 @@ bool AudacityIntegration::initialize()
                 if (!active) pimpl->tracks[i].lastLevel = 0.0f;
             }
         }
-        if (active) {
-            emit positionChanged(normPos);
-            for (int i = 0; i < levels.size(); ++i) {
-                emit levelMeterUpdate(i, levels[i]);
-            }
-            emit masterLevelsChanged(pimpl->masterL.load(std::memory_order_relaxed),
-                                     pimpl->masterR.load(std::memory_order_relaxed));
+        if (transportActive) emit positionChanged(normPos);
+        if (active || previouslyActive) {
+            for (int i = 0; i < levels.size(); ++i) emit levelMeterUpdate(i, levels[i]);
+            emit masterLevelsChanged(active ? pimpl->masterL.load(std::memory_order_relaxed) : 0.0f,
+                                     active ? pimpl->masterR.load(std::memory_order_relaxed) : 0.0f);
         }
+        previouslyActive = active;
     });
     pimpl->uiTimer->start();
 
@@ -1627,17 +1626,58 @@ void AudacityIntegration::setupMixcastRecording()
     qInfo() << "Mixcast 4 recording setup complete: 14 tracks created";
 }
 
+void AudacityIntegration::clearLiveMonitorMeters()
+{
+    int count = 0;
+    {
+        QMutexLocker locker(&pimpl->mutex);
+        pimpl->monitoring = false;
+        count = pimpl->tracks.size();
+        for (auto& track : pimpl->tracks) track.lastLevel = 0.0f;
+        pimpl->masterL.store(0.0f, std::memory_order_relaxed);
+        pimpl->masterR.store(0.0f, std::memory_order_relaxed);
+    }
+    for (int i = 0; i < count; ++i) emit levelMeterUpdate(i, 0.0f);
+    emit masterLevelsChanged(0.0f, 0.0f);
+}
+
 void AudacityIntegration::processAudio(const float* input, int inChannels, float* output, int outChannels, int frames, double sampleRate)
+{
+    processAudioInternal(input, inChannels, output, outChannels, frames, sampleRate, false);
+}
+
+void AudacityIntegration::processAudioInternal(const float* input, int inChannels, float* output, int outChannels, int frames, double sampleRate, bool checkMode)
 {
     if (frames <= 0)
         return;
 
     QMutexLocker locker(&pimpl->mutex);
-    if (!pimpl->playing && !pimpl->recording)
+    // The transition publishes its mode before clearing meters under this same
+    // mutex, so an in-flight callback cannot restore readings after the clear.
+    if (checkMode && AudioEngine::instance().getMode() != AudioEngine::Mode::Recording)
         return;
+    const bool transportActive = pimpl->playing || pimpl->recording;
+    pimpl->monitoring = false;
+    if (!transportActive) {
+        for (auto& track : pimpl->tracks) track.lastLevel = 0.0f;
+        bool anySolo = false, hasMonitor = false;
+        for (const auto& track : pimpl->tracks) anySolo |= track.solo;
+        if (input && inChannels > 0 && output && outChannels > 0) {
+            for (const auto& track : pimpl->tracks) {
+                hasMonitor |= track.monitorMode == 2 && !track.muted && (!anySolo || track.solo) &&
+                              track.inputChannel >= 0 && track.inputChannel < inChannels &&
+                              (track.channels != 2 || track.inputChannel < inChannels - 1);
+            }
+        }
+        if (!hasMonitor) {
+            pimpl->masterL.store(0.0f, std::memory_order_relaxed);
+            pimpl->masterR.store(0.0f, std::memory_order_relaxed);
+            return;
+        }
+    }
 
     QString problem;
-    if (!std::isfinite(sampleRate) || std::abs(sampleRate - pimpl->sampleRate) > 0.5) {
+    if (transportActive && (!std::isfinite(sampleRate) || std::abs(sampleRate - pimpl->sampleRate) > 0.5)) {
         problem = tr("Recording project rate (%1 Hz) does not match the audio device rate (%2 Hz). Change the audio device rate before continuing.")
                       .arg(pimpl->sampleRate).arg(sampleRate);
     } else if (pimpl->recording) {
@@ -1733,24 +1773,35 @@ void AudacityIntegration::processAudio(const float* input, int inChannels, float
                 float gainL = t.volume * static_cast<float>(std::cos(panAngle)) * std::sqrt(2.0f);
                 float gainR = t.volume * static_cast<float>(std::sin(panAngle)) * std::sqrt(2.0f);
 
-                // Don't double-play samples just written in this block while recording
-                if (!(pimpl->recording && t.armed) && curFrame * 2 + 1 < t.samples.size()) {
+                // Never play stored audio while stopped or re-play samples
+                // just captured in this block on an armed recording track.
+                const bool hasSample = pimpl->playing && !(pimpl->recording && t.armed) &&
+                                       curFrame * 2 + 1 < t.samples.size();
+                if (hasSample) {
                     float sL = t.samples[curFrame * 2];
                     float sR = t.samples[curFrame * 2 + 1];
                     mixL += sL * gainL;
                     mixR += sR * gainR;
-                    if (f == frames - 1) {
+                    if (f == frames - 1)
                         t.lastLevel = 0.5f * (std::abs(sL) + std::abs(sR)) * t.volume;
-                    }
-                } else if (input && inChannels > 0 && t.inputChannel >= 0 && t.inputChannel < inChannels &&
-                           (t.channels != 2 || t.inputChannel < inChannels - 1) &&
-                           (t.monitorMode == 2 || (t.monitorMode == 1 && t.armed))) {
+                }
+                const bool monitor = t.monitorMode == 2 ||
+                                     (t.monitorMode == 1 && transportActive && t.armed && !hasSample);
+                if (monitor && input && inChannels > 0 && t.inputChannel >= 0 && t.inputChannel < inChannels &&
+                    (t.channels != 2 || t.inputChannel < inChannels - 1)) {
                     int chL = t.inputChannel;
                     int chR = t.channels == 2 ? chL + 1 : chL;
-                    const float left = input[f * inChannels + chL];
-                    const float right = input[f * inChannels + chR];
-                    mixL += (std::isfinite(left) ? left : 0.0f) * gainL;
-                    mixR += (std::isfinite(right) ? right : 0.0f) * gainR;
+                    const float rawL = input[f * inChannels + chL];
+                    const float rawR = input[f * inChannels + chR];
+                    const float left = std::isfinite(rawL) ? rawL : 0.0f;
+                    const float right = std::isfinite(rawR) ? rawR : 0.0f;
+                    mixL += left * gainL;
+                    mixR += right * gainR;
+                    pimpl->monitoring = true;
+                    if (!transportActive) {
+                        const float peak = std::max(std::min(std::abs(left), 1.0f), std::min(std::abs(right), 1.0f));
+                        t.lastLevel = std::max(t.lastLevel, peak * t.volume);
+                    }
                 }
             }
 
@@ -1779,7 +1830,7 @@ void AudacityIntegration::processAudio(const float* input, int inChannels, float
     if (pimpl->recording) {
         pimpl->playheadFrame += static_cast<size_t>(frames);
         pimpl->recomputeDuration();
-    } else {
+    } else if (pimpl->playing) {
         size_t maxFrames = 0;
         for (const auto& t : pimpl->tracks)
             maxFrames = std::max(maxFrames, t.samples.size() / 2);

@@ -128,6 +128,7 @@ private slots:
     void testEmptyRecordingProjectSafety();
     void testExportProtectsProjectFile();
     void testRecordingInputSafety();
+    void testLiveInputMonitoring();
     void testRecordingTransportTransitions();
     void testRecordingEditingAndHistory();
     void testRecordingEffectValidation();
@@ -2075,6 +2076,128 @@ void SoundcoreTests::testRecordingInputSafety()
     QCOMPARE(rec.getWaveformData(0, 0, 200), original);
     QVERIFY(errors.at(2).at(0).toString().contains("does not match"));
     QCOMPARE(stopped.size(), 4); // one normal stop and three rejected callbacks
+    rec.shutdown();
+}
+
+void SoundcoreTests::testLiveInputMonitoring()
+{
+    AudacityIntegration rec;
+    QVERIFY(rec.initialize());
+    QVERIFY(rec.createProject(48000, 2));
+    constexpr int frames = 128;
+    std::vector<float> input(frames * 2, 0.3f), output(frames * 2);
+    auto render = [&]() {
+        std::fill(output.begin(), output.end(), 0.0f);
+        rec.processAudio(input.data(), 2, output.data(), 2, frames, 48000);
+        return output[0];
+    };
+    // Neither Off nor Auto should monitor stopped, even on an armed track.
+    rec.setTrackMonitor(0, 0);
+    QCOMPARE(render(), 0.0f);
+    rec.setTrackMonitor(0, 1);
+    QCOMPARE(render(), 0.0f);
+    rec.setTrackMonitor(0, 2);
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(rec.saveProject(dir.filePath("monitor.sceproj")));
+    QSignalSpy levels(&rec, &AudacityIntegration::masterLevelsChanged);
+    QSignalSpy positions(&rec, &AudacityIntegration::positionChanged);
+    QVERIFY(std::abs(render() - std::tanh(0.3f)) < 0.001f);
+    QTRY_VERIFY_WITH_TIMEOUT(!levels.isEmpty(), 2000);
+    QVERIFY(levels.last()[0].toFloat() > 0.1f);
+    QVERIFY(rec.trackLevel(0) > 0.2f);
+    QCOMPARE(rec.position(), 0.0);
+    QCOMPARE(rec.duration(), 0.0);
+    QVERIFY(!rec.isProjectModified());
+    QVERIFY(positions.isEmpty());
+
+    rec.setTrackMute(0, true);
+    QCOMPARE(render(), 0.0f);
+    QCOMPARE(rec.trackLevel(0), 0.0f);
+    rec.setTrackMute(0, false);
+    QVERIFY(rec.addTrack(1));
+    rec.setTrackSolo(1, true);
+    QCOMPARE(render(), 0.0f);
+    rec.setTrackSolo(1, false);
+    rec.setTrackInputChannel(0, 1); // Stereo pair is unavailable.
+    QCOMPARE(render(), 0.0f);
+    rec.setTrackInputChannel(0, 0);
+    input[0] = std::numeric_limits<float>::quiet_NaN();
+    input[1] = std::numeric_limits<float>::infinity();
+    QCOMPARE(render(), 0.0f);
+    QVERIFY(std::isfinite(output[0]) && std::isfinite(output[1]));
+    std::fill(input.begin(), input.end(), 0.3f);
+    rec.processAudio(input.data(), 2, nullptr, 0, frames, 48000);
+    QCOMPARE(rec.trackLevel(0), 0.0f);
+    std::fill(output.begin(), output.end(), 0.0f);
+    rec.processAudio(nullptr, 0, output.data(), 2, frames, 48000);
+    QCOMPARE(output[0], 0.0f);
+
+    // Create a clip; On adds live input, Auto selects the clip instead.
+    rec.setTrackMonitor(0, 0);
+    std::fill(input.begin(), input.end(), 0.2f);
+    QVERIFY(rec.startRecording());
+    render();
+    rec.stopRecording();
+    const auto waveform = rec.getWaveformData(0, 0, 64);
+    rec.setPosition(0);
+    std::fill(input.begin(), input.end(), 0.3f);
+    rec.setTrackMonitor(0, 1);
+    rec.play();
+    QVERIFY(std::abs(render() - std::tanh(0.2f)) < 0.001f);
+    rec.stop();
+    rec.setTrackMonitor(0, 2);
+    rec.play();
+    QVERIFY(std::abs(render() - std::tanh(0.5f)) < 0.001f);
+    rec.stop();
+    QCOMPARE(rec.getWaveformData(0, 0, 64), waveform);
+
+    // A fake stream exercises UI clearing and delayed meter updates without hardware.
+    FakeAudioStream backend;
+    fakeStream = &backend;
+    AudioEngine engine;
+    engine.m_streamApi.open = &fakeOpen;
+    engine.m_streamApi.start = &fakeStart;
+    engine.m_streamApi.stop = &fakeStop;
+    engine.m_streamApi.isActive = &fakeIsActive;
+    engine.m_streamApi.close = &fakeClose;
+    engine.m_streamApi.terminate = &fakeTerminate;
+    engine.m_initialized = true;
+    PaStreamParameters in{};
+    in.device = 2; in.channelCount = 2; in.sampleFormat = paFloat32;
+    PaStreamParameters out{};
+    out.device = 3; out.channelCount = 2; out.sampleFormat = paFloat32;
+    QVERIFY(engine.applyInputDevice(in, "fake-in"));
+    QVERIFY(engine.applyOutputDevice(out, "fake-out"));
+    RecordModeWidget widget(&rec);
+    widget.setAudioEngine(&engine);
+    engine.setMode(AudioEngine::Mode::Recording);
+    QVERIFY(engine.startProcessing());
+    auto* trackMeter = widget.findChild<QProgressBar*>("recordTrackMeter0");
+    auto* masterMeter = widget.findChild<QProgressBar*>("recordMasterMeterLeft");
+    QVERIFY(trackMeter && masterMeter);
+    render();
+    QTRY_VERIFY_WITH_TIMEOUT(trackMeter->value() > 0 && masterMeter->value() > 0, 2000);
+    engine.setMode(AudioEngine::Mode::DJ);
+    QCOMPARE(rec.trackLevel(0), 0.0f);
+    QCOMPARE(trackMeter->value(), 0);
+    QCOMPARE(masterMeter->value(), 0);
+    emit rec.levelMeterUpdate(0, 0.7f);
+    emit rec.masterLevelsChanged(0.7f, 0.7f);
+    QCOMPARE(trackMeter->value(), 0);
+    QCOMPARE(masterMeter->value(), 0);
+    engine.setMode(AudioEngine::Mode::Recording);
+    render();
+    QTRY_VERIFY_WITH_TIMEOUT(trackMeter->value() > 0 && masterMeter->value() > 0, 2000);
+    engine.stopProcessing();
+    QCOMPARE(rec.trackLevel(0), 0.0f);
+    QCOMPARE(trackMeter->value(), 0);
+    QCOMPARE(masterMeter->value(), 0);
+    QTest::qWait(100);
+    QCOMPARE(trackMeter->value(), 0);
+    QCOMPARE(masterMeter->value(), 0);
+    engine.shutdown();
+    fakeStream = nullptr;
     rec.shutdown();
 }
 

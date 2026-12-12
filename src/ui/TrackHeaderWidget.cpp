@@ -114,6 +114,7 @@ void TrackHeaderWidget::createTrackHeader(int track)
     // Monitor mode
     QComboBox* monitorCombo = new QComboBox();
     monitorCombo->addItems({"Off", "Auto", "On"});
+    monitorCombo->setToolTip(tr("On routes live input to the master even when stopped. Use headphones to avoid feedback."));
     monitorCombo->setCurrentIndex(1);
     monitorCombo->setFixedWidth(50);
     monitorCombo->setStyleSheet("QComboBox { background: #2a2a2a; border: 1px solid #444; color: #fff; padding: 2px; font-size: 9px; }");
