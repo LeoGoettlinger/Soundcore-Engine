@@ -13,6 +13,8 @@
 #include <QAbstractButton>
 #include <QMouseEvent>
 #include <cmath>
+#include <bit>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <limits>
@@ -116,6 +118,7 @@ private slots:
     void testAudioEncoderFinalization();
     void testAtomicExportFailure();
     void testMixxxDjEngine();
+    void testDjSampleRangeSafety();
     void testDjTransportAndUi();
     void testDjActiveDeckOverview();
     void testMonoAudioOutput();
@@ -1427,6 +1430,92 @@ void SoundcoreTests::testMixxxDjEngine()
     QVERIFY(recs[0].endsWith("mix_rec.wav"));
     QCOMPARE(dj.getPlaylistTracks("Recently Added").size(), 2);
 
+    dj.shutdown();
+}
+
+void SoundcoreTests::testDjSampleRangeSafety()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString ordinary = dir.filePath("ordinary.wav");
+    const auto source = makeSineStereo(48000, 1.0, 440.0, 0.3f);
+    QVERIFY(AudioEncoder::encodeBuffer(ordinary, "WAV", source, 48000, 2, 32));
+    auto patchSamples = [&](const QString& path, float value) {
+        if (!QFile::copy(ordinary, path)) return false;
+        QFile file(path);
+        if (!file.open(QIODevice::ReadWrite)) return false;
+        QByteArray wav = file.readAll();
+        const qsizetype offset = wav.indexOf("data", 12);
+        if (offset < 0 || offset + 16 > wav.size()) return false;
+        const float values[] = {value, -value};
+        for (int i = 0; i < 2; ++i) {
+            const std::uint32_t bits = std::bit_cast<std::uint32_t>(values[i]);
+            for (int b = 0; b < 4; ++b)
+                wav[offset + 8 + i * 4 + b] = static_cast<char>((bits >> (8 * b)) & 0xff);
+        }
+        return file.resize(0) && file.seek(0) && file.write(wav) == wav.size();
+    };
+    const QString extreme = dir.filePath("extreme.wav");
+    const QString headroom = dir.filePath("headroom.wav");
+    QVERIFY(patchSamples(extreme, std::numeric_limits<float>::max()));
+    QVERIFY(patchSamples(headroom, 16.0f));
+    const auto decoded = AudioDecoder::decodeFile(extreme, 48000, 2);
+    QVERIFY2(decoded.valid, qPrintable(decoded.error));
+    QVERIFY(std::abs(decoded.samples[0]) > 16.0f); // Finite, but unsafe for DJ DSP.
+    const auto supported = AudioDecoder::decodeFile(headroom, 48000, 2);
+    QVERIFY2(supported.valid, qPrintable(supported.error));
+    QCOMPARE(supported.samples[0], 16.0f);
+
+    MixxxIntegration dj;
+    QVERIFY(dj.initialize());
+    QVERIFY(dj.loadTrack(1, ordinary));
+    dj.play(1);
+    const double position = dj.position(1);
+    QSignalSpy errors(&dj, &MixxxIntegration::errorOccurred);
+    QVERIFY(!dj.loadTrack(1, extreme));
+    QCOMPARE(errors.size(), 1);
+    QVERIFY(errors[0][0].toString().contains("supported DJ range"));
+    QCOMPARE(dj.trackPath(1), ordinary);
+    QVERIFY(dj.isPlaying(1));
+    QCOMPARE(dj.position(1), position);
+
+    QVERIFY(dj.loadTrack(1, headroom));
+    dj.setCrossfader(-1.0f);
+    dj.setVolume(1, 1.0f);
+    dj.setMasterVolume(1.0f);
+    dj.setEq(1, 2.0f, 2.0f, 2.0f);
+    dj.setFilter(1, 800.0f, 0.8f);
+    QVERIFY(dj.enableEffect(1, 1, "Delay"));
+    QVERIFY(dj.enableEffect(1, 2, "Bitcrusher"));
+    QVERIFY(dj.enableEffect(1, 3, "Compressor"));
+    QVERIFY(dj.enableEffect(1, 4, "Filter"));
+    for (int slot = 1; slot <= 4; ++slot) {
+        dj.setEffectParameter(1, slot, "Mix", 1.0f);
+        dj.setEffectParameter(1, slot, "Depth", 1.0f);
+        dj.setEffectParameter(1, slot, "Feedback", 1.0f);
+    }
+    const QString mix = dir.filePath("safe-mix.wav");
+    QVERIFY(dj.startRecording(mix));
+    dj.play(1);
+    double energy = 0.0;
+    for (int block = 0; block < 10; ++block) {
+        std::vector<float> output(1024 * 2, 0.0f);
+        dj.renderFrames(output.data(), 1024, 2, 48000);
+        for (float sample : output) {
+            QVERIFY(std::isfinite(sample));
+            QVERIFY(std::abs(sample) <= 1.0f);
+            if (block > 1) energy += static_cast<double>(sample) * sample;
+        }
+        QVERIFY(std::isfinite(dj.masterLevelLeft()));
+        QVERIFY(std::isfinite(dj.masterLevelRight()));
+    }
+    QVERIFY(energy > 0.01); // DSP must recover rather than remain poisoned.
+    QVERIFY(dj.stopRecording());
+    const auto recorded = AudioDecoder::decodeFile(mix, 48000, 2);
+    QVERIFY2(recorded.valid, qPrintable(recorded.error));
+    QVERIFY(!recorded.samples.empty());
+    QVERIFY(std::all_of(recorded.samples.cbegin(), recorded.samples.cend(),
+                        [](float v) { return std::isfinite(v) && std::abs(v) <= 1.0f; }));
     dj.shutdown();
 }
 

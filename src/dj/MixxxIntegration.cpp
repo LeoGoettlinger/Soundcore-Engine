@@ -24,6 +24,10 @@
 
 namespace {
 
+// DJ DSP is calibrated for normalized audio. Allow 24 dB of float
+// headroom while rejecting pathological finite inputs before analysis/DSP.
+constexpr float maxDeckSample = 16.0f;
+
 struct Biquad {
     float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f;
     float a1 = 0.0f, a2 = 0.0f;
@@ -38,9 +42,16 @@ struct Biquad {
 
     float process(float x, int ch)
     {
-        float y = b0 * x + z1[ch];
-        z1[ch] = b1 * x - a1 * y + z2[ch];
-        z2[ch] = b2 * x - a2 * y;
+        const float y = b0 * x + z1[ch];
+        const float next1 = b1 * x - a1 * y + z2[ch];
+        const float next2 = b2 * x - a2 * y;
+        if (!std::isfinite(y) || !std::isfinite(next1) || !std::isfinite(next2)) {
+            // Do not let one bad sample permanently poison filter history.
+            z1[ch] = z2[ch] = 0.0f;
+            return 0.0f;
+        }
+        z1[ch] = next1;
+        z2[ch] = next2;
         return y;
     }
 
@@ -431,6 +442,11 @@ bool MixxxIntegration::loadTrack(int deck, const QString& filePath)
         return false;
     }
 
+    if (std::any_of(decoded.samples.cbegin(), decoded.samples.cend(),
+                    [](float sample) { return std::abs(sample) > maxDeckSample; })) {
+        emit errorOccurred(tr("Track contains samples outside the supported DJ range (−16 to +16)."));
+        return false;
+    }
     QVector<float> peaks = AudioDecoder::computeWaveformPeaks(decoded.samples, 2, 600);
     double bpm = estimateBpmSimple(decoded.samples, 2, decoded.sampleRate);
 
@@ -1289,6 +1305,12 @@ void MixxxIntegration::renderFrames(float* output, int frames, int outChannels, 
                         sL = sL * (1.0f - fx.mix) + fL * fx.mix;
                         sR = sR * (1.0f - fx.mix) + fR * fx.mix;
                     }
+                    if (!std::isfinite(sL) || !std::isfinite(sR)) {
+                        // Discard poisoned delay/filter/compressor history so
+                        // subsequent samples can recover without reloading.
+                        fx.resetHistory();
+                        sL = sR = 0.0f;
+                    }
                 }
 
                 mixBuf[static_cast<size_t>(f) * 2] += sL * deckGain;
@@ -1310,8 +1332,11 @@ void MixxxIntegration::renderFrames(float* output, int frames, int outChannels, 
         double sumR = 0.0;
         float mv = pimpl->masterVolume;
         for (int f = 0; f < frames; ++f) {
-            float l = std::tanh(mixBuf[static_cast<size_t>(f) * 2] * mv);
-            float r = std::tanh(mixBuf[static_cast<size_t>(f) * 2 + 1] * mv);
+            const float mixedL = mixBuf[static_cast<size_t>(f) * 2];
+            const float mixedR = mixBuf[static_cast<size_t>(f) * 2 + 1];
+            // The recording taps this mix before the device-output guard.
+            const float l = std::isfinite(mixedL) ? std::tanh(mixedL * mv) : 0.0f;
+            const float r = std::isfinite(mixedR) ? std::tanh(mixedR * mv) : 0.0f;
             mixBuf[static_cast<size_t>(f) * 2] = l;
             mixBuf[static_cast<size_t>(f) * 2 + 1] = r;
             sumL += static_cast<double>(l) * l;
