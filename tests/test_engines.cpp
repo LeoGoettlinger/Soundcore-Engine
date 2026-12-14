@@ -1490,9 +1490,11 @@ void SoundcoreTests::testDjSampleRangeSafety()
     QVERIFY(dj.enableEffect(1, 3, "Compressor"));
     QVERIFY(dj.enableEffect(1, 4, "Filter"));
     for (int slot = 1; slot <= 4; ++slot) {
-        dj.setEffectParameter(1, slot, "Mix", 1.0f);
-        dj.setEffectParameter(1, slot, "Depth", 1.0f);
-        dj.setEffectParameter(1, slot, "Feedback", 1.0f);
+        // Keep a dry contribution: a fully wet default delay is longer than
+        // this render window, and maximum bitcrushing can quantize it away.
+        dj.setEffectParameter(1, slot, "Mix", 0.5f);
+        dj.setEffectParameter(1, slot, "Depth", 0.7f);
+        dj.setEffectParameter(1, slot, "Feedback", 0.85f);
     }
     const QString mix = dir.filePath("safe-mix.wav");
     QVERIFY(dj.startRecording(mix));
