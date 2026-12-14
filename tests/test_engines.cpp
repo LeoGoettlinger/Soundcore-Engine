@@ -104,6 +104,7 @@ private slots:
     void testAudioSettingsPreferences();
     void testAudioModeTransitions();
     void testAudioClientRouting();
+    void testNonFiniteOutputSafety();
     void testCoalescedAudioXruns();
     void testAudioStreamFallbackAndRestart();
     void testUnexpectedAudioStreamStop();
@@ -128,6 +129,7 @@ private slots:
     void testEmptyRecordingProjectSafety();
     void testExportProtectsProjectFile();
     void testRecordingInputSafety();
+    void testExtremeRecordingLevels();
     void testLiveInputMonitoring();
     void testRecordingTransportTransitions();
     void testRecordingEditingAndHistory();
@@ -959,6 +961,60 @@ void SoundcoreTests::testAudioClientRouting()
     QCOMPARE(captureMono.availableRead(), 4);
     QCOMPARE(monitorStereo.availableRead(), 4);
     QCOMPARE(xruns.size(), 1);
+}
+
+void SoundcoreTests::testNonFiniteOutputSafety()
+{
+    AudioEngine engine;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    const float large = std::numeric_limits<float>::max();
+    const float source[] = {nan, inf, -inf, 2.0f, -2.0f, 0.5f,
+                            large, -large, 0.25f};
+    bool inject = true;
+    const int callback = engine.registerAudioCallback([&](const float*, int, float* out, int channels, int frames, double) {
+        if (inject && out && channels == 3 && frames == 3)
+            std::copy(std::begin(source), std::end(source), out);
+    });
+    float output[9]{};
+    engine.processAudioBlock(nullptr, 0, output, 3, 3);
+    QCOMPARE(output[0], 0.0f);
+    QCOMPARE(output[1], 0.0f);
+    QCOMPARE(output[2], 0.0f);
+    QVERIFY(std::abs(output[3] - std::tanh(2.0f)) < 1e-6f);
+    QVERIFY(std::abs(output[4] + std::tanh(2.0f)) < 1e-6f);
+    QCOMPARE(output[5], 0.5f);
+    QCOMPARE(output[6], 1.0f);
+    QCOMPARE(output[7], -1.0f);
+    QCOMPARE(output[8], 0.25f);
+    QVERIFY(std::isfinite(engine.outputRmsLeft()));
+    QVERIFY(std::isfinite(engine.outputRmsRight()));
+    QVERIFY(engine.outputRmsLeft() > 0.0f && engine.outputRmsLeft() <= 1.0f);
+    QVERIFY(engine.outputRmsRight() > 0.0f && engine.outputRmsRight() <= 1.0f);
+
+    // An invalid ring-buffer contribution or overflow is contained too.
+    inject = false;
+    RingBuffer first(2, 4), second(2, 4);
+    const int firstId = engine.registerClient({AudioEngine::ClientType::Deck, 2, nullptr, &first, nullptr});
+    const int secondId = engine.registerClient({AudioEngine::ClientType::Deck, 2, nullptr, &second, nullptr});
+    const float a[] = {nan, 0.2f, large, -large};
+    const float b[] = {0.1f, 0.3f, large, -large};
+    QCOMPARE(first.write(a, 2, 2), 2);
+    QCOMPARE(second.write(b, 2, 2), 2);
+    float stereo[4]{};
+    engine.processAudioBlock(nullptr, 0, stereo, 2, 2);
+    QCOMPARE(stereo[0], 0.0f);
+    QVERIFY(std::abs(stereo[1] - 0.5f) < 1e-6f);
+    QCOMPARE(stereo[2], 0.0f);
+    QCOMPARE(stereo[3], 0.0f);
+    QVERIFY(std::isfinite(engine.outputRmsLeft()));
+    QVERIFY(std::isfinite(engine.outputRmsRight()));
+    engine.unregisterClient(firstId);
+    engine.unregisterClient(secondId);
+    engine.unregisterAudioCallback(callback);
+    engine.processAudioBlock(nullptr, 0, stereo, 2, 2);
+    QCOMPARE(engine.outputRmsLeft(), 0.0f);
+    QCOMPARE(engine.outputRmsRight(), 0.0f);
 }
 
 void SoundcoreTests::testCoalescedAudioXruns()
@@ -2076,6 +2132,53 @@ void SoundcoreTests::testRecordingInputSafety()
     QCOMPARE(rec.getWaveformData(0, 0, 200), original);
     QVERIFY(errors.at(2).at(0).toString().contains("does not match"));
     QCOMPARE(stopped.size(), 4); // one normal stop and three rejected callbacks
+    rec.shutdown();
+}
+
+void SoundcoreTests::testExtremeRecordingLevels()
+{
+    AudacityIntegration rec;
+    QVERIFY(rec.initialize());
+    QVERIFY(rec.createProject(48000, 2));
+    constexpr int frames = 32;
+    const float large = std::numeric_limits<float>::max();
+    std::vector<float> input(frames * 2), output(frames * 2);
+    for (int f = 0; f < frames; ++f) {
+        input[f * 2] = large;
+        input[f * 2 + 1] = -large;
+    }
+    rec.setTrackVolume(0, 2.0f);
+    rec.setTrackMonitor(0, 2);
+    rec.setMasterVolume(0.0f);
+    rec.processAudio(input.data(), 2, output.data(), 2, frames, 48000);
+    QVERIFY(std::all_of(output.cbegin(), output.cend(), [](float x) { return x == 0.0f; }));
+
+    QVERIFY(rec.startRecording());
+    rec.processAudio(input.data(), 2, output.data(), 2, frames, 48000);
+    QCOMPARE(rec.trackLevel(0), 1.0f);
+    QVERIFY(std::all_of(output.cbegin(), output.cend(), [](float x) { return x == 0.0f; }));
+    rec.stopRecording();
+    const auto captured = rec.getWaveformData(0, 0, frames);
+    QCOMPARE(captured[0], large); // Meter safety does not clip captured samples.
+    QCOMPARE(captured[1], -large);
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString silentPath = dir.filePath("muted-master.wav");
+    QVERIFY(rec.exportAudio(silentPath, "WAV", 48000, 16));
+    const auto silent = AudioDecoder::decodeFile(silentPath, 48000, 2);
+    QVERIFY2(silent.valid, qPrintable(silent.error));
+    QVERIFY(!silent.samples.empty());
+    QVERIFY(std::all_of(silent.samples.cbegin(), silent.samples.cend(),
+                        [](float x) { return std::isfinite(x) && std::abs(x) < 0.001f; }));
+    rec.setTrackMonitor(0, 0);
+    rec.setMasterVolume(1.0f);
+    rec.setPosition(0.0);
+    rec.play();
+    std::fill(output.begin(), output.end(), 0.0f);
+    rec.processAudio(nullptr, 0, output.data(), 2, frames, 48000);
+    QCOMPARE(output[0], 1.0f);
+    QCOMPARE(output[1], -1.0f);
+    QCOMPARE(rec.trackLevel(0), 1.0f);
     rec.shutdown();
 }
 

@@ -20,6 +20,7 @@
 #include <QUuid>
 #include <algorithm>
 #include <atomic>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -1521,21 +1522,30 @@ bool AudacityIntegration::exportAudio(const QString& filePath, const QString& fo
             return false;
         }
         mixdown.assign(maxFrames * 2, 0.0f);
-        for (const auto& t : pimpl->tracks) {
-            if (t.muted) continue;
-            if (anySolo && !t.solo) continue;
-            double panAngle = (static_cast<double>(t.pan) + 1.0) * 0.5 * (M_PI * 0.5);
-            float gainL = t.volume * static_cast<float>(std::cos(panAngle)) * std::sqrt(2.0f);
-            float gainR = t.volume * static_cast<float>(std::sin(panAngle)) * std::sqrt(2.0f);
-            size_t tFrames = t.samples.size() / 2;
-            for (size_t f = 0; f < tFrames; ++f) {
-                mixdown[f * 2] += t.samples[f * 2] * gainL;
-                mixdown[f * 2 + 1] += t.samples[f * 2 + 1] * gainR;
+        // Match the live mixer's wider accumulation without allocating a
+        // second project-sized buffer. Finite float samples and gains cannot
+        // overflow double even when many tracks contribute.
+        constexpr size_t blockFrames = 1024;
+        std::array<double, blockFrames * 2> block{};
+        for (size_t start = 0; start < maxFrames;) {
+            const size_t count = std::min(blockFrames, maxFrames - start);
+            std::fill(block.begin(), block.begin() + count * 2, 0.0);
+            for (const auto& t : pimpl->tracks) {
+                if (t.muted || (anySolo && !t.solo)) continue;
+                double panAngle = (static_cast<double>(t.pan) + 1.0) * 0.5 * (M_PI * 0.5);
+                float gainL = t.volume * static_cast<float>(std::cos(panAngle)) * std::sqrt(2.0f);
+                float gainR = t.volume * static_cast<float>(std::sin(panAngle)) * std::sqrt(2.0f);
+                const size_t tFrames = t.samples.size() / 2;
+                if (start >= tFrames) continue;
+                const size_t available = std::min(count, tFrames - start);
+                for (size_t f = 0; f < available; ++f) {
+                    block[f * 2] += static_cast<double>(t.samples[(start + f) * 2]) * gainL;
+                    block[f * 2 + 1] += static_cast<double>(t.samples[(start + f) * 2 + 1]) * gainR;
+                }
             }
-        }
-        float mv = pimpl->masterVolume;
-        for (float& s : mixdown) {
-            s = std::tanh(s * mv);
+            for (size_t i = 0; i < count * 2; ++i)
+                mixdown[start * 2 + i] = static_cast<float>(std::tanh(block[i] * pimpl->masterVolume));
+            start += count;
         }
     }
 
@@ -1732,7 +1742,7 @@ void AudacityIntegration::processAudioInternal(const float* input, int inChannel
             if (t.samples.size() < neededSamples) {
                 t.samples.resize(neededSamples, 0.0f);
             }
-            float peakSq = 0.0f;
+            double peakSq = 0.0;
             if (input && inChannels > 0) {
                 int chL = t.inputChannel < inChannels ? t.inputChannel : 0;
                 int chR = (t.channels == 2 && chL + 1 < inChannels) ? chL + 1 : chL;
@@ -1743,10 +1753,10 @@ void AudacityIntegration::processAudioInternal(const float* input, int inChannel
                     if (!std::isfinite(sR)) sR = 0.0f;
                     t.samples[(writeStart + f) * 2] = sL;
                     t.samples[(writeStart + f) * 2 + 1] = sR;
-                    peakSq += sL * sL + sR * sR;
+                    peakSq += static_cast<double>(sL) * sL + static_cast<double>(sR) * sR;
                 }
             }
-            t.lastLevel = std::sqrt(peakSq / (2.0f * frames));
+            t.lastLevel = static_cast<float>(std::min(1.0, std::sqrt(peakSq / (2.0 * frames))));
         }
     }
 
@@ -1761,7 +1771,7 @@ void AudacityIntegration::processAudioInternal(const float* input, int inChannel
         float mv = pimpl->masterVolume;
 
         for (int f = 0; f < frames; ++f) {
-            float mixL = 0.0f, mixR = 0.0f;
+            double mixL = 0.0, mixR = 0.0;
             size_t curFrame = pimpl->playheadFrame + static_cast<size_t>(f);
 
             for (int ti = 0; ti < pimpl->tracks.size(); ++ti) {
@@ -1780,10 +1790,13 @@ void AudacityIntegration::processAudioInternal(const float* input, int inChannel
                 if (hasSample) {
                     float sL = t.samples[curFrame * 2];
                     float sR = t.samples[curFrame * 2 + 1];
-                    mixL += sL * gainL;
-                    mixR += sR * gainR;
-                    if (f == frames - 1)
-                        t.lastLevel = 0.5f * (std::abs(sL) + std::abs(sR)) * t.volume;
+                    mixL += static_cast<double>(sL) * gainL;
+                    mixR += static_cast<double>(sR) * gainR;
+                    if (f == frames - 1) {
+                        const double level = 0.5 * (std::abs(static_cast<double>(sL)) +
+                                                    std::abs(static_cast<double>(sR))) * t.volume;
+                        t.lastLevel = static_cast<float>(std::min(1.0, level));
+                    }
                 }
                 const bool monitor = t.monitorMode == 2 ||
                                      (t.monitorMode == 1 && transportActive && t.armed && !hasSample);
@@ -1795,8 +1808,8 @@ void AudacityIntegration::processAudioInternal(const float* input, int inChannel
                     const float rawR = input[f * inChannels + chR];
                     const float left = std::isfinite(rawL) ? rawL : 0.0f;
                     const float right = std::isfinite(rawR) ? rawR : 0.0f;
-                    mixL += left * gainL;
-                    mixR += right * gainR;
+                    mixL += static_cast<double>(left) * gainL;
+                    mixR += static_cast<double>(right) * gainR;
                     pimpl->monitoring = true;
                     if (!transportActive) {
                         const float peak = std::max(std::min(std::abs(left), 1.0f), std::min(std::abs(right), 1.0f));

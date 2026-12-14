@@ -592,7 +592,12 @@ void AudioEngine::processAudioBlock(const float* input, int inChannels, float* o
         for (unsigned long f = 0; f < frames; ++f) {
             for (int c = 0; c < outChannels; ++c) {
                 float& sample = output[f * outChannels + c];
-                if (sample > 1.0f || sample < -1.0f) {
+                // A client may produce NaN/Inf, or finite contributions may
+                // overflow while mixing. Never send invalid samples to the
+                // device, meters, or master capture buffer.
+                if (!std::isfinite(sample)) {
+                    sample = 0.0f;
+                } else if (sample > 1.0f || sample < -1.0f) {
                     sample = std::tanh(sample);
                 }
             }
