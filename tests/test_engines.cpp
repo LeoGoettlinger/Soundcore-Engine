@@ -12,6 +12,7 @@
 #include <QProcessEnvironment>
 #include <QAbstractButton>
 #include <QMouseEvent>
+#include <QPixmap>
 #include <cmath>
 #include <bit>
 #include <cstdint>
@@ -114,6 +115,7 @@ private slots:
     void testAudioMetersAfterStreamTransitions();
     void testTransportWhenAudioStreamStops();
     void testAudioEncodeDecodeRoundTrip();
+    void testWaveformPeakSafety();
     void testDecoderErrorsAndResampling();
     void testAudioEncoderFinalization();
     void testAtomicExportFailure();
@@ -1129,6 +1131,58 @@ void SoundcoreTests::testAudioEncodeDecodeRoundTrip()
     float maxPeak = 0.0f;
     for (float p : peaks) maxPeak = std::max(maxPeak, std::abs(p));
     QVERIFY(maxPeak > 0.4f);
+}
+
+void SoundcoreTests::testWaveformPeakSafety()
+{
+    const float large = std::numeric_limits<float>::max();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    const std::vector<float> multichannel = {
+        large, large, -large, -large, // A float accumulator overflows before cancellation.
+        large, large, -large, -large / 2.0f,
+        nan, inf, -0.5f, -0.5f,
+        0.9f // An incomplete frame must be ignored.
+    };
+    const QVector<float> expected = {0, 0, 0, 1, -0.25f, 0};
+    QCOMPARE(AudioDecoder::computeWaveformPeaks(multichannel, 4, 3), expected);
+    const QVector<float> highResolution = {0, 0, 0, 0, 0, 0, 0, 1, 0, 1, -0.25f, 0, -0.25f, 0};
+    QCOMPARE(AudioDecoder::computeWaveformPeaks(multichannel, 4, 7), highResolution);
+    QCOMPARE(AudioDecoder::computeWaveformPeaks(multichannel, 4, 1), (QVector<float>{-0.25f, 1.0f}));
+    QVERIFY(AudioDecoder::computeWaveformPeaks(multichannel, 0, 1).isEmpty());
+    QVERIFY(AudioDecoder::computeWaveformPeaks(multichannel, 20, 1).isEmpty());
+    QVERIFY(AudioDecoder::computeWaveformPeaks(multichannel, 4, 0).isEmpty());
+    QVERIFY(AudioDecoder::computeWaveformPeaks(multichannel, 4, AudioDecoder::MaxWaveformPeaks + 1).isEmpty());
+    QVERIFY(AudioDecoder::computeWaveformPeaks(multichannel, 4, std::numeric_limits<int>::max()).isEmpty());
+
+    // Actual recording samples remain untouched while their displayed peaks
+    // are normalized and finite.
+    AudacityIntegration rec;
+    QVERIFY(rec.initialize());
+    QVERIFY(rec.createProject(48000, 2));
+    const float input[] = {large, large, -large, -large};
+    QVERIFY(rec.startRecording());
+    rec.processAudio(input, 2, nullptr, 0, 2, 48000);
+    rec.stopRecording();
+    QCOMPARE(rec.getWaveformPeaks(0, 2), (QVector<float>{0, 1, -1, 0}));
+    QCOMPARE(rec.getWaveformData(0, 0, 2)[0], large);
+    rec.shutdown();
+
+    // Even malformed callers cannot feed invalid geometry to QPainter.
+    WaveformWidget widget;
+    widget.resize(320, 100);
+    widget.setWaveformData({nan, inf, -2.0f, 2.0f, 0.25f, 0.75f, 17.0f});
+    QCOMPARE(widget.waveformData(), (QVector<float>{0, 0, -1, 1, 0.25f, 0.75f}));
+    widget.setPlayheadPosition(0.5);
+    widget.setPlayheadPosition(std::numeric_limits<double>::quiet_NaN());
+    widget.setPlayheadPosition(std::numeric_limits<double>::infinity());
+    QCOMPARE(widget.playheadPosition(), 0.5);
+    widget.setSelection(0.2, 0.8);
+    widget.setSelection(std::numeric_limits<double>::quiet_NaN(), 1.0);
+    QVERIFY(!widget.grab().isNull());
+    widget.setWaveformData({0.1f}); // Incomplete peak pair.
+    QVERIFY(widget.waveformData().isEmpty());
+    QVERIFY(!widget.grab().isNull());
 }
 
 void SoundcoreTests::testDecoderErrorsAndResampling()

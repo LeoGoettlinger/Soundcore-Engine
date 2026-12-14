@@ -19,7 +19,8 @@ public:
     ~WaveformWidget() override;
 
     void setAudioEngine(AudioEngine* engine);
-    void setWaveformData(const QVector<float>& peaks); // Normalized peak values
+    // Invalid values become silence; out-of-range peaks are clipped for display.
+    void setWaveformData(const QVector<float>& peaks); // Min/max pairs
     void setPlayheadPosition(double position); // 0.0 - 1.0
     const QVector<float>& waveformData() const { return m_peaks; }
     double playheadPosition() const { return m_playheadPos; }

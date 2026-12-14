@@ -339,35 +339,51 @@ AudioDecoder::DecodedAudio AudioDecoder::decodeFile(const QString& filePath, int
 QVector<float> AudioDecoder::computeWaveformPeaks(const std::vector<float>& samples, int channels, int numPeaks)
 {
     QVector<float> peaks;
-    if (samples.empty() || channels <= 0 || numPeaks <= 0)
+    if (samples.empty() || channels <= 0 || numPeaks <= 0 || numPeaks > MaxWaveformPeaks)
         return peaks;
 
-    int totalFrames = static_cast<int>(samples.size()) / channels;
+    const size_t channelCount = static_cast<size_t>(channels);
+    const size_t totalFrames = samples.size() / channelCount;
     if (totalFrames == 0)
         return peaks;
 
-    peaks.resize(numPeaks * 2);
-    double framesPerPeak = static_cast<double>(totalFrames) / numPeaks;
+    try {
+        peaks.resize(static_cast<qsizetype>(numPeaks) * 2);
+    } catch (const std::bad_alloc&) {
+        return {};
+    }
 
-    for (int p = 0; p < numPeaks; ++p) {
-        int startFrame = static_cast<int>(p * framesPerPeak);
-        int endFrame = std::min(totalFrames, static_cast<int>((p + 1) * framesPerPeak));
-        if (endFrame <= startFrame)
-            endFrame = std::min(totalFrames, startFrame + 1);
-
-        float minVal = 0.0f;
-        float maxVal = 0.0f;
-        for (int f = startFrame; f < endFrame; ++f) {
-            float mono = 0.0f;
-            for (int c = 0; c < channels; ++c) {
-                mono += samples[static_cast<size_t>(f) * channels + c];
+    // Integer bin boundaries avoid truncating very long audio to int, and
+    // avoid overflow from multiplying a frame count by the peak index.
+    const size_t peakCount = static_cast<size_t>(numPeaks);
+    const size_t framesPerPeak = totalFrames / peakCount;
+    const size_t remainder = totalFrames % peakCount;
+    size_t startFrame = 0;
+    size_t remainderSum = 0;
+    for (size_t p = 0; p < peakCount; ++p) {
+        size_t nextFrame = startFrame + framesPerPeak;
+        remainderSum += remainder;
+        if (remainderSum >= peakCount) {
+            ++nextFrame;
+            remainderSum -= peakCount;
+        }
+        // At high display resolutions, repeat the frame covering an empty bin.
+        const size_t endFrame = nextFrame > startFrame ? nextFrame : std::min(totalFrames, startFrame + 1);
+        double minVal = 0.0;
+        double maxVal = 0.0;
+        for (size_t f = startFrame; f < endFrame; ++f) {
+            double mono = 0.0;
+            for (size_t c = 0; c < channelCount; ++c) {
+                const float sample = samples[f * channelCount + c];
+                if (std::isfinite(sample)) mono += static_cast<double>(sample);
             }
-            mono /= channels;
+            mono /= static_cast<double>(channelCount);
             minVal = std::min(minVal, mono);
             maxVal = std::max(maxVal, mono);
         }
-        peaks[p * 2] = std::clamp(minVal, -1.0f, 1.0f);
-        peaks[p * 2 + 1] = std::clamp(maxVal, -1.0f, 1.0f);
+        peaks[static_cast<qsizetype>(p * 2)] = static_cast<float>(std::clamp(minVal, -1.0, 1.0));
+        peaks[static_cast<qsizetype>(p * 2 + 1)] = static_cast<float>(std::clamp(maxVal, -1.0, 1.0));
+        startFrame = nextFrame;
     }
 
     return peaks;

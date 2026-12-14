@@ -37,6 +37,7 @@ A unified Linux desktop application combining a **4-deck DJ mixing engine** and 
 - **Audio Engine** using PortAudio duplex/output fallback, a `RingBuffer` utility, `libsoxr` resampling, and `FFmpeg` codecs. Recording and DJ mix encoding currently allocate and perform I/O in audio callbacks, so real-time safety and low-latency performance are not guaranteed.
 - Switching away from recording mode pauses playback or capture and preserves the playhead and captured samples. Switching away from DJ mode pauses decks and finalizes an active mix recording.
 - Master meters clear when audio stops or the DJ mode changes; input-only capture reports no output level.
+- Waveform displays normalize their peaks without changing stored audio; peak requests are limited to one million display bins.
 - The final device-output stage silences non-finite samples before updating its meters and output buffer. This is a safety fallback, not a substitute for real-time-safe processing or healthy input signals.
 - Recording track monitoring: **On** routes live input to the master even with transport stopped and alongside playback; **Auto** monitors armed inputs during transport only where no clip is playing. Use headphones or otherwise prevent acoustic feedback before enabling live monitoring.
 - Mono device output is the average of the processed left and right channels in both DJ and recording modes; out-of-phase stereo content can cancel. DJ mix recordings remain stereo.

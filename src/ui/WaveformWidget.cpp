@@ -28,11 +28,15 @@ void WaveformWidget::setAudioEngine(AudioEngine* engine)
 void WaveformWidget::setWaveformData(const QVector<float>& peaks)
 {
     m_peaks = peaks;
+    if (m_peaks.size() % 2 != 0) m_peaks.removeLast();
+    for (float& peak : m_peaks)
+        peak = std::isfinite(peak) ? std::clamp(peak, -1.0f, 1.0f) : 0.0f;
     update();
 }
 
 void WaveformWidget::setPlayheadPosition(double position)
 {
+    if (!std::isfinite(position)) return;
     m_playheadPos = qBound(0.0, position, 1.0);
     update();
 }
@@ -52,6 +56,7 @@ void WaveformWidget::setSelectionEnabled(bool enabled)
 
 void WaveformWidget::setSelection(double start, double end)
 {
+    if (!std::isfinite(start) || !std::isfinite(end)) return;
     m_selectionStart = qBound(0.0, start, 1.0);
     m_selectionEnd = qBound(0.0, end, 1.0);
     if (m_selectionStart > m_selectionEnd)
